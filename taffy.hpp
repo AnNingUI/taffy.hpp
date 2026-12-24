@@ -1,10 +1,11 @@
-// taffy.hpp - C++17/C++20 header-only CSS layout library (Flexbox, Grid, Block)
+// taffy.hpp - C++17/C++20 header-only CSS layout library (Flexbox, Grid, Grid Lanes, Block)
 // Ported from the Rust "taffy" library by Dioxus Labs
 // https://github.com/DioxusLabs/taffy
 //
-// Verified against taffy's full XML fixture corpus (6,652 fixtures, 100%) and the reference
-// Rust implementation. Tested compilers: MSVC 19.44 (VS2022, /std:c++17 and /std:c++20, /W4),
-// GCC 16.1 and Clang 20.1 (-std=c++17 / -std=c++20, -Wall -Wextra); all warning-free.
+// Synced with taffy 0.17.0 (including Grid Lanes, CSS Grid Level 3). Verified against taffy's
+// full XML fixture corpus (7,360 fixtures, 100%) and the reference Rust implementation.
+// Tested compilers: MSVC 19.44 (VS2022, /std:c++17 and /std:c++20, /W4), GCC 16.1 and Clang 20.1
+// (-std:c++17 / -std:c++20, -Wall -Wextra); all warning-free.
 //
 // Usage: #include "taffy.hpp"
 // Namespace: taffy
@@ -12,12 +13,17 @@
 // Feature flags (define before include):
 //   TAFFY_FLEXBOX        - Flexbox layout (enabled by default)
 //   TAFFY_GRID           - CSS Grid layout (enabled by default)
+//   TAFFY_GRID_LANES     - Grid Lanes layout, display: grid-lanes (enabled with grid)
 //   TAFFY_BLOCK_LAYOUT   - Block layout with float support (enabled by default)
 //   TAFFY_FLOAT_LAYOUT   - Float support for block layout (enabled with block)
 //   TAFFY_CONTENT_SIZE   - Track content size in Layout/LayoutOutput
 //   TAFFY_CSS_PARSE      - CSS string parsing for Style
 //   TAFFY_JSON           - JSON serialization/deserialization
 //   TAFFY_DEBUG          - Debug tree printing
+//
+// Each feature can also be disabled with the matching TAFFY_NO_* macro
+// (TAFFY_NO_FLEXBOX, TAFFY_NO_GRID, TAFFY_NO_GRID_LANES, TAFFY_NO_BLOCK_LAYOUT,
+// TAFFY_NO_FLOAT_LAYOUT, TAFFY_NO_CONTENT_SIZE).
 //
 // calc() values are NOT supported in this port.
 
@@ -31,6 +37,10 @@
 #endif
 #if !defined(TAFFY_GRID) && !defined(TAFFY_NO_GRID)
 #define TAFFY_GRID
+#endif
+// Grid Lanes (display: grid-lanes, css-grid-3) requires grid; enabled by default with grid
+#if defined(TAFFY_GRID) && !defined(TAFFY_GRID_LANES) && !defined(TAFFY_NO_GRID_LANES)
+#define TAFFY_GRID_LANES
 #endif
 #if !defined(TAFFY_BLOCK_LAYOUT) && !defined(TAFFY_NO_BLOCK_LAYOUT)
 #define TAFFY_BLOCK_LAYOUT
@@ -225,7 +235,7 @@ struct Size<std::optional<float>> {
         return *this;
     }
 
-#ifdef TAFFY_FLEXBOX
+    #ifdef TAFFY_FLEXBOX
     std::optional<float> main(FlexDirection dir) const { return is_row(dir) ? width : height; }
     std::optional<float> cross(FlexDirection dir) const { return is_row(dir) ? height : width; }
     Size& set_main(FlexDirection dir, std::optional<float> v) { (is_row(dir) ? width : height) = v; return *this; }
@@ -379,6 +389,32 @@ struct Rect {
 template <typename T, typename U>
 constexpr auto operator+(const Rect<T>& a, const Rect<U>& b) -> Rect<decltype(a.left + b.left)> {
     return {a.left + b.left, a.right + b.right, a.top + b.top, a.bottom + b.bottom};
+}
+
+// --- FloatInsets ---
+// Ref: src/geometry.rs `FloatInsets`
+/// The distances that a horizontal band of space is inset from the left and right edges of a
+/// container. Used for the space taken up by floats, and for the position of a containing block
+/// within a block formatting context.
+struct FloatInsets {
+    /// The inset from the left edge
+    float left{0.0f};
+    /// The inset from the right edge
+    float right{0.0f};
+    constexpr FloatInsets() = default;
+    constexpr FloatInsets(float l, float r) : left(l), right(r) {}
+    constexpr bool operator==(const FloatInsets& o) const { return left == o.left && right == o.right; }
+    constexpr bool operator!=(const FloatInsets& o) const { return !(*this == o); }
+};
+/// Zero insets on both sides
+inline constexpr FloatInsets FloatInsets_ZERO{0.0f, 0.0f};
+/// A containing block can extend beyond the BFC, so a real float edge can have a zero or negative
+/// inset. An empty side must leave any such inset unchanged when combining segments with `max`.
+inline constexpr FloatInsets FloatInsets_NO_FLOATS{
+    -std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()};
+
+inline constexpr FloatInsets operator+(const FloatInsets& a, const FloatInsets& b) {
+    return FloatInsets{a.left + b.left, a.right + b.right};
 }
 
 // --- MinMax<Min, Max> ---
@@ -772,6 +808,9 @@ enum class Display : uint8_t {
 #ifdef TAFFY_GRID
     Grid,
 #endif
+#ifdef TAFFY_GRID_LANES
+    GridLanes,  // CSS Grid Level 3 grid lanes (display: grid-lanes)
+#endif
     None
 };
 
@@ -835,6 +874,31 @@ inline bool is_dense(GridAutoFlow f) { return f == GridAutoFlow::RowDense || f =
 inline AbsoluteAxis primary_axis(GridAutoFlow f) {
     return (f == GridAutoFlow::Row || f == GridAutoFlow::RowDense) ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical;
 }
+#endif
+
+#ifdef TAFFY_GRID_LANES
+// Ref: src/style/grid.rs `GridLanesDirection` (css-grid-3 section grid-lanes-orientation)
+enum class GridLanesDirection : uint8_t {
+    Normal,   // row tracks if grid-template-columns is none and rows is not, else column tracks
+    Row,      // row tracks; items stack along the inline axis
+    Column    // column tracks; items stack along the block axis
+};
+
+// Ref: src/style/grid.rs `FitTolerance` - the tie threshold for grid lanes auto-placement.
+// `FitTolerance::infinite()` places items strictly in cursor order.
+struct FitTolerance {
+    LengthPercentage inner{LengthPercentage::length(0.0f)};
+
+    static constexpr FitTolerance zero() { return FitTolerance{LengthPercentage::length(0.0f)}; }
+    static constexpr FitTolerance infinite() {
+        return FitTolerance{LengthPercentage::length(std::numeric_limits<float>::infinity())};
+    }
+    static constexpr FitTolerance length(float v) { return FitTolerance{LengthPercentage::length(v)}; }
+    static constexpr FitTolerance percent(float v) { return FitTolerance{LengthPercentage::percent(v)}; }
+    constexpr LengthPercentage into_length_percentage() const { return inner; }
+    constexpr bool operator==(const FitTolerance& o) const { return inner == o.inner; }
+    constexpr bool operator!=(const FitTolerance& o) const { return inner != o.inner; }
+};
 #endif
 
 // ===========================================================================
@@ -1143,9 +1207,11 @@ inline std::optional<float> cl_fit_content_limit(CompactLength cl, std::optional
     }
 }
 
-/// Whether the sizing function has a fixed (definite) component
+/// Whether the sizing function has a fixed (definite) component.
+/// A fixed sizing function is a `<length-percentage>` (including `calc()`), matching Rust's
+/// `CompactLength::is_length_percentage_or_calc` - `fit-content()` is NOT fixed.
 inline bool cl_has_fixed_component(CompactLength cl) {
-    return cl.is_length_or_percentage() || cl.is_fit_content();
+    return cl.is_length_or_percentage();
 }
 
 /// Whether a min track sizing function behaves as `auto` (an auto keyword, or a percentage which
@@ -1835,6 +1901,10 @@ struct Style {
     std::vector<TrackSizingFunction> grid_auto_rows{};
     std::vector<TrackSizingFunction> grid_auto_columns{};
     GridAutoFlow grid_auto_flow{GridAutoFlow::Row};
+#ifdef TAFFY_GRID_LANES
+    GridLanesDirection grid_lanes_direction{GridLanesDirection::Normal};
+    FitTolerance fit_tolerance{FitTolerance::zero()};
+#endif
     std::vector<GridTemplateArea> grid_template_areas{};
     std::vector<std::vector<std::string>> grid_template_column_names{};
     std::vector<std::vector<std::string>> grid_template_row_names{};
@@ -1859,6 +1929,9 @@ struct Style {
             && grid_template_rows == o.grid_template_rows && grid_template_columns == o.grid_template_columns
             && grid_auto_rows == o.grid_auto_rows && grid_auto_columns == o.grid_auto_columns
             && grid_auto_flow == o.grid_auto_flow && grid_template_areas == o.grid_template_areas
+#ifdef TAFFY_GRID_LANES
+            && grid_lanes_direction == o.grid_lanes_direction && fit_tolerance == o.fit_tolerance
+#endif
             && grid_template_column_names == o.grid_template_column_names
             && grid_template_row_names == o.grid_template_row_names
             && grid_row == o.grid_row && grid_column == o.grid_column
@@ -3279,12 +3352,14 @@ struct FlexAlgoConstants {
     Size<std::optional<float>> node_inner_size{};
     /// Whether the known main size of the node (if any) is definite
     bool known_main_size_is_definite{true};
+    /// Whether the known cross size of the node (if any) is definite. This is `false` when a parent
+    /// imposes a cross size on this node that is derived from the node's own content, in which case
+    /// it is indefinite for the purposes of resolving percentage sizes of items.
+    bool known_cross_size_is_definite{true};
     /// Whether the node has a known main size which is definite
     bool has_definite_main_size{false};
     /// Whether the node has a known cross size which is definite
     bool has_definite_cross_size{false};
-    /// Whether the cross-axis space non-stretched items are fit-content sized into is definite
-    bool cross_axis_available_space_is_definite{false};
 
     /// The size of the virtual container containing the flex items
     Size<float> container_size{0.0f, 0.0f};
@@ -3341,6 +3416,7 @@ inline FlexAlgoConstants flex_compute_constants(Tree& tree, const Style& style,
     Size<std::optional<float>> known_dimensions, Size<bool> known_dimensions_are_definite,
     Size<std::optional<float>> parent_size, Size<AvailableSpace> available_space) {
     (void)tree;
+    (void)available_space;
     FlexAlgoConstants c;
     c.dir = style.flex_direction;
     c.is_row = is_row(c.dir);
@@ -3401,17 +3477,17 @@ inline FlexAlgoConstants flex_compute_constants(Tree& tree, const Style& style,
     c.node_inner_size = fs_sub_f32(known_dimensions, content_box_inset.sum_axes());
     c.known_main_size_is_definite = known_dimensions_are_definite.main(c.dir);
     c.has_definite_main_size = c.known_main_size_is_definite && known_dimensions.main(c.dir).has_value();
-    c.has_definite_cross_size = known_dimensions_are_definite.cross(c.dir) && known_dimensions.cross(c.dir).has_value();
-    c.cross_axis_available_space_is_definite =
-        c.has_definite_cross_size || available_space.cross(c.dir).is_definite();
+    c.known_cross_size_is_definite = known_dimensions_are_definite.cross(c.dir);
+    c.has_definite_cross_size = c.known_cross_size_is_definite && known_dimensions.cross(c.dir).has_value();
 
     // Percentages in `gap` resolve against the node's inner size (or zero if it is unknown)
     Size<std::optional<float>> gap_basis = c.node_inner_size.or_(Size<std::optional<float>>{0.0f, 0.0f});
     c.gap = Size<float>{resolve_or_zero(style.gap.width, gap_basis.width),
                         resolve_or_zero(style.gap.height, gap_basis.height)};
 
-    c.container_size = Size_f32_ZERO;
-    c.inner_container_size = Size_f32_ZERO;
+    // Keep the known outer main size rather than reconstructing it from the inner size.
+    c.container_size = Size_f32_ZERO.with_main(c.dir, c.node_outer_size.main(c.dir).value_or(0.0f));
+    c.inner_container_size = Size_f32_ZERO.with_main(c.dir, c.node_inner_size.main(c.dir).value_or(0.0f));
     return c;
 }
 
@@ -3444,11 +3520,12 @@ inline std::vector<FlexItem> flex_generate_items(Tree& tree, NodeId node, const 
     const Style& container_style = tree.style(node);
     (void)container_style;
 
-    // Percentage sizes of items resolve against the container's inner size, but only if that
-    // size is definite. A known main size derived from the container's own content is treated as
-    // indefinite here.
-    const Size<std::optional<float>> percent_resolution_size =
-        c.known_main_size_is_definite ? c.node_inner_size : c.node_inner_size.with_main(c.dir, std::nullopt);
+    // Percentage sizes of items resolve against the container's inner size, but only if that size
+    // is definite. A known size which is derived from the container's own content is treated as
+    // indefinite here. (Only a height can be indefinite: a known width is always definite.)
+    Size<std::optional<float>> percent_resolution_size = c.node_inner_size;
+    if (!c.known_main_size_is_definite) percent_resolution_size.set_main(c.dir, std::nullopt);
+    if (!c.known_cross_size_is_definite) percent_resolution_size.set_cross(c.dir, std::nullopt);
 
     std::vector<FlexItem> items;
     const size_t count = tree.child_count(node);
@@ -4233,13 +4310,29 @@ inline void flex_determine_container_main_size(Tree& tree, Size<AvailableSpace> 
                     const float flex_fraction = item.content_flex_fraction;
                     float flex_contribution = 0.0f;
                     if (item.content_flex_fraction > 0.0f) {
-                        flex_contribution = std::max(1.0f, item.flex_grow) * flex_fraction;
+                        // The spec scales the contribution by a fractional grow factor. Web content relies on
+                        // factors below 1 being treated as 1, so only a factor of exactly 0 removes it.
+                        flex_contribution = item.flex_grow == 0.0f ? 0.0f : std::max(1.0f, item.flex_grow) * flex_fraction;
                     } else if (item.content_flex_fraction < 0.0f) {
                         const float scaled_shrink_factor = std::max(1.0f, item.flex_shrink) * item.inner_flex_basis;
                         flex_contribution = scaled_shrink_factor == 0.0f ? 0.0f : scaled_shrink_factor * flex_fraction;
                     }
-                    const float size = item.flex_basis + flex_contribution + item.margin.main_axis_sum(constants.dir);
-                    if (floor_by_largest_item) largest_item_size = std::max(largest_item_size, size);
+                    // CSS Flexbox 9.9.1 step 4: clamp by the max main size floored by the min main size.
+                    const float size = fm_clamp_f32(item.flex_basis + flex_contribution,
+                                                std::optional<float>(item.resolved_minimum_main_size),
+                                                item.max_size.main(constants.dir))
+                        + item.margin.main_axis_sum(constants.dir);
+                    if (floor_by_largest_item) {
+                        // This floor is not in the spec: it exists for web compatibility, where a wrapping row
+                        // is never narrower than an item's content contribution. It therefore ignores both the
+                        // grow factor and the min/max clamp applied to `size` above.
+                        const float unclamped_contribution = flex_fraction > 0.0f
+                            ? std::max(1.0f, item.flex_grow) * flex_fraction
+                            : flex_contribution;
+                        const float unclamped_size =
+                            item.flex_basis + unclamped_contribution + item.margin.main_axis_sum(constants.dir);
+                        largest_item_size = std::max(largest_item_size, unclamped_size);
+                    }
                     item_main_size_sum += size;
                 }
                 const float gap_sum = sum_axis_gaps(constants.gap.main(dir), line.items.size());
@@ -4321,10 +4414,10 @@ inline void flex_resolve_flexible_lengths(FlexLine& line, const FlexAlgoConstant
         const float used = total_main_axis_gap + items_space;
         float free_space;
         if (growing && sum_flex_grow < 1.0f) {
-            free_space = fm_min_f32(initial_free_space * sum_flex_grow - total_main_axis_gap,
+            free_space = fm_min_f32(initial_free_space * sum_flex_grow,
                                     fm_sub(inner_main_size, std::optional<float>(used)));
         } else if (shrinking && sum_flex_shrink < 1.0f) {
-            free_space = fm_max_f32(initial_free_space * sum_flex_shrink - total_main_axis_gap,
+            free_space = fm_max_f32(initial_free_space * sum_flex_shrink,
                                     fm_sub(inner_main_size, std::optional<float>(used)));
         } else {
             free_space = fm_sub(inner_main_size, std::optional<float>(used)).value_or(used_flex_factor - used);
@@ -4381,23 +4474,32 @@ inline void flex_resolve_flexible_lengths(FlexLine& line, const FlexAlgoConstant
 
 // --- Step 7: hypothetical cross size ---
 
-/// Compute whether each of an item's known dimensions should be treated as definite.
+/// Compute whether each of an item's known dimensions should be treated as definite when performing
+/// layout on the item.
+///
+/// An item's width is always definite: it is resolved before the item's contents are laid out, so
+/// percentage widths within the item always resolve against it.
+///
+/// An item's height is only definite if:
+///   - It is the main size, and the container has a definite main size or the item's used flex basis
+///     is definite. See <https://www.w3.org/TR/css-flexbox-1/#definite-sizes>
+///   - It is the cross size, and the item is stretched (it stretches to the flex line, whose size is
+///     known by the time the item's final layout is performed) or its cross size style resolved to a
+///     definite size. Otherwise it is content-based and therefore indefinite.
 inline Size<bool> flex_item_known_dimension_definiteness(const FlexAlgoConstants& constants, const FlexItem& item) {
     const FlexDirection dir = constants.dir;
-    const bool main_is_definite = constants.has_definite_main_size || item.flex_basis_is_definite;
-
-    const bool has_cross_auto_margins =
-        item.margin_is_auto.cross_start(dir) || item.margin_is_auto.cross_end(dir);
-    const bool cross_size_is_definite = !has_cross_auto_margins
-        && (item.align_self.keyword == AlignItemsKeyword::Stretch && item.size_style.cross(dir).is_auto());
-    const bool cross_is_definite = cross_size_is_definite
-        || item.size.cross(dir).has_value()
-        || (!constants.is_row && constants.cross_axis_available_space_is_definite);
-
-    Size<bool> out{true, true};
-    out.set_main(dir, main_is_definite);
-    out.set_cross(dir, cross_is_definite);
-    return out;
+    bool height_is_definite;
+    if (is_row(dir)) {
+        const bool has_cross_auto_margins =
+            item.margin_is_auto.cross_start(dir) || item.margin_is_auto.cross_end(dir);
+        const Dimension cross_size = item.size_style.cross(dir);
+        const bool is_stretched = !has_cross_auto_margins
+            && (cross_size.is_stretch() || (item.align_self.keyword == AlignItemsKeyword::Stretch && cross_size.is_auto()));
+        height_is_definite = is_stretched || item.size.cross(dir).has_value();
+    } else {
+        height_is_definite = constants.has_definite_main_size || item.flex_basis_is_definite;
+    }
+    return Size<bool>{true, height_is_definite};
 }
 
 /// Determine the hypothetical cross size of each item.
@@ -4425,7 +4527,7 @@ inline void flex_determine_hypothetical_cross_size(Tree& tree, FlexLine& line, c
         const std::optional<float> transferred_max_cross =
             child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(dir);
 
-        const std::optional<float> child_cross = fo_max_f32(
+        std::optional<float> child_cross = fo_max_f32(
             fm_clamp(child.size.cross(dir), transferred_min_cross, transferred_max_cross), padding_border_sum);
 
         AvailableSpace child_available_cross = available_space.cross(dir).map_definite_value([&](float val) {
@@ -4442,9 +4544,24 @@ inline void flex_determine_hypothetical_cross_size(Tree& tree, FlexLine& line, c
             fm_max(fm_sub(divided_node_inner_cross,
                           std::optional<float>(child.margin.cross_axis_sum(dir))),
                    std::optional<float>(0.0f));
+        // A cross size that is a sizing keyword (min-content, max-content, fit-content,
+        // fit-content(...)) determines the available space constraint the item is measured under.
+        // A definite stretch-fit cross size participates in the hypothetical measurement. Final
+        // stretching uses the flex line in `determine_used_cross_size` and may grow beyond this size.
         const auto keyword_resolution = flex_resolve_sizing_keyword(
             child.size_style.cross(dir), cross_stretch_size, constants.node_inner_size.cross(dir));
-        if (keyword_resolution) child_available_cross = keyword_resolution->available;
+        if (keyword_resolution) {
+            if (keyword_resolution->exact) {
+                // Like the final stretched size in `determine_used_cross_size`, a stretch-fit size is
+                // not clamped by min/max sizes transferred through the aspect ratio
+                child_cross = fo_max_f32(
+                    fm_clamp(std::optional<float>(keyword_resolution->exact_value),
+                             child.min_size.cross(dir), child.max_size.cross(dir)),
+                    padding_border_sum);
+            } else {
+                child_available_cross = keyword_resolution->available;
+            }
+        }
 
         const float child_inner_cross = child_cross.has_value()
             ? *child_cross
@@ -5141,12 +5258,7 @@ inline LayoutOutput flex_compute_preliminary(Tree& tree, NodeId node, LayoutInpu
         : flex_collect_flex_lines(constants, available_space, flex_items);
 
     // Determine the container's main size (if not already known), then re-resolve percentage gaps
-    if (constants.node_inner_size.main(constants.dir)) {
-        const float inner_main_size = *constants.node_inner_size.main(constants.dir);
-        constants.inner_container_size.set_main(constants.dir, inner_main_size);
-        constants.container_size.set_main(constants.dir,
-            inner_main_size + constants.content_box_inset.main_axis_sum(constants.dir));
-    } else {
+    if (!constants.node_outer_size.main(constants.dir).has_value()) {
         flex_determine_container_main_size(tree, available_space, flex_lines, constants, measure_fn);
         constants.node_inner_size.set_main(constants.dir, std::optional<float>(constants.inner_container_size.main(constants.dir)));
         constants.node_outer_size.set_main(constants.dir, std::optional<float>(constants.container_size.main(constants.dir)));
@@ -5278,13 +5390,29 @@ inline LayoutOutput flex_compute_layout(Tree& tree, NodeId node, LayoutInput inp
     Size<std::optional<float>> styled_based_known_dimensions =
         known_dimensions.or_(fs_max_f32(min_max_definite_size.or_(clamped_style_size), padding_border_sum));
 
-    if (inputs.run_mode == RunMode::ComputeSize) {
-        if (styled_based_known_dimensions.width && styled_based_known_dimensions.height) {
-            return LayoutOutput::from_outer_size(Size<float>{*styled_based_known_dimensions.width, *styled_based_known_dimensions.height});
+    // Skip layout when both dimensions are known, or when only the known width was requested.
+    if (inputs.run_mode == RunMode::ComputeSize && styled_based_known_dimensions.width.has_value()
+        && (styled_based_known_dimensions.height.has_value() || inputs.axis == RequestedAxis::Horizontal)) {
+        const FlexDirection dir = style.flex_direction;
+        std::optional<float> cross_size;
+        if (styled_based_known_dimensions.cross(dir).has_value()) {
+            Rect<float> inset = padding + border;
+            float gutter = 0.0f;
+            const Overflow overflow_main = is_row(dir) ? style.overflow.x : style.overflow.y;
+            if (overflow_main == Overflow::Scroll) {
+                gutter = style.scrollbar_width;
+                if (is_row(dir)) inset.bottom += gutter;
+                else if (style.direction == Direction::Rtl) inset.left += gutter;
+                else inset.right += gutter;
+            }
+            // Match full layout's rounding when subtracting the scrollbar gutter.
+            const float floor = inset.cross_axis_sum(dir) - gutter;
+            cross_size = fm_clamp_f32(*styled_based_known_dimensions.cross(dir), min_size.cross(dir), max_size.cross(dir));
+            cross_size = std::max(*cross_size, floor);
         }
-        if (inputs.axis == RequestedAxis::Horizontal && styled_based_known_dimensions.width) {
-            return LayoutOutput::from_outer_size(Size<float>{*styled_based_known_dimensions.width, 0.0f});
-        }
+        const Size<std::optional<float>> styled_size = styled_based_known_dimensions.with_cross(dir, cross_size);
+        return LayoutOutput::from_outer_size(
+            Size<float>{styled_size.width.value_or(0.0f), styled_size.height.value_or(0.0f)});
     }
 
     // Normalize the definiteness flags: they only apply to dimensions which were passed in as
@@ -5807,7 +5935,7 @@ enum class AutoRepeatStrategy : uint8_t { MaxRepetitionsThatDoNotOverflow, MinRe
 /// Compute the number of auto-repeat repetitions and the total number of explicit tracks in an axis
 inline std::pair<uint16_t, uint16_t> compute_explicit_grid_size_in_axis(
     const Style& style, std::optional<float> auto_fit_container_size, AutoRepeatStrategy auto_fit_strategy,
-    AbsoluteAxis axis) {
+    AbsoluteAxis axis, const std::vector<float>* intrinsic_auto_repeat_track_sizes = nullptr) {
     const auto& template_tracks = (axis == AbsoluteAxis::Horizontal) ? style.grid_template_columns : style.grid_template_rows;
 
     // If template contains no tracks, then there are trivially zero explicit tracks
@@ -5842,8 +5970,16 @@ inline std::pair<uint16_t, uint16_t> compute_explicit_grid_size_in_axis(
         if (def.kind == GridTemplateComponent::Single) {
             if (!tsf_has_fixed_component(def.single_track)) all_track_defs_have_fixed_component = false;
         } else {
-            for (auto& tsf : def.repeat_val.tracks)
-                if (!tsf_has_fixed_component(tsf)) all_track_defs_have_fixed_component = false;
+            for (auto& tsf : def.repeat_val.tracks) {
+                bool fixed_component = tsf_has_fixed_component(tsf);
+                if (!fixed_component && intrinsic_auto_repeat_track_sizes != nullptr
+                    && (def.repeat_val.count.kind == RepetitionCount::AutoFit
+                        || def.repeat_val.count.kind == RepetitionCount::AutoFill)
+                    && tsf.min.is_intrinsic() && tsf.max.is_intrinsic()) {
+                    fixed_component = true;
+                }
+                if (!fixed_component) all_track_defs_have_fixed_component = false;
+            }
         }
     }
 
@@ -5901,7 +6037,15 @@ inline std::pair<uint16_t, uint16_t> compute_explicit_grid_size_in_axis(
             (axis == AbsoluteAxis::Horizontal) ? style.gap.width : style.gap.height, *auto_fit_container_size);
 
         float per_repetition_track_used_space = 0.0f;
-        for (auto& tsf : repetition_definition->tracks) per_repetition_track_used_space += track_definite_value(tsf);
+        for (size_t track_index = 0; track_index < repetition_definition->tracks.size(); ++track_index) {
+            const TrackSizingFunction& tsf = repetition_definition->tracks[track_index];
+            if (intrinsic_auto_repeat_track_sizes != nullptr && !tsf_has_fixed_component(tsf)
+                && track_index < intrinsic_auto_repeat_track_sizes->size()) {
+                per_repetition_track_used_space += (*intrinsic_auto_repeat_track_sizes)[track_index];
+            } else {
+                per_repetition_track_used_space += track_definite_value(tsf);
+            }
+        }
 
         // We special case the first repetition because the number of gaps in the first repetition
         // depends on the number of non-repeating tracks in the template
@@ -6609,7 +6753,7 @@ std::optional<float> spanned_track_limit(GridItem& item, AbstractAxis axis, std:
 
 /// Similar to spanned_track_limit, but excludes fit-content() arguments from the limit
 inline std::optional<float> spanned_fixed_track_limit(GridItem& item, AbstractAxis axis,
-                                                      std::vector<GridTrack>& axis_tracks,
+                                                      const std::vector<GridTrack>& axis_tracks,
                                                       std::optional<float> axis_parent_size) {
     auto range = item.track_range_excluding_lines(axis);
     bool tracks_all_fixed = true;
@@ -6932,11 +7076,15 @@ float item_minimum_contribution_cached(Tree& tree, MF& measure_fn, GridItem& ite
 struct IntrinsicSizeMeasurer {
     AbstractAxis axis{AbstractAxis::Inline};
     Size<std::optional<float>> inner_node_size{};
-    bool estimate_is_base_size{false};
+    // How an other-axis track's size is estimated: 0 = definite value of its max track sizing
+    // function, 1 = its base size, 2 = None (no estimate; used by the grid-lanes intrinsic
+    // auto-repeat pass, whose `get_track_size_estimate` returns `None`).
+    int estimate_mode{0};
 
     /// Estimate of an other-axis track's size passed to child size measurement functions
     std::optional<float> estimate(const GridTrack& track, std::optional<float> parent_size) const {
-        if (estimate_is_base_size) return track.base_size;
+        if (estimate_mode == 1) return track.base_size;
+        if (estimate_mode == 2) return std::nullopt;
         return cl_definite_value(track.max_track_sizing_function, parent_size);
     }
 
@@ -7379,8 +7527,8 @@ void expand_flexible_tracks(Tree& tree, MF& measure_fn, AbstractAxis axis, std::
                             std::vector<GridTrack>& other_axis_tracks, std::vector<GridItem>& items,
                             std::optional<float> axis_min_size, std::optional<float> axis_max_size,
                             AvailableSpace axis_available_space_for_expansion,
-                            Size<std::optional<float>> inner_node_size, bool estimate_is_base_size) {
-    IntrinsicSizeMeasurer measurer{axis, inner_node_size, estimate_is_base_size};
+                            Size<std::optional<float>> inner_node_size, int estimate_mode) {
+    IntrinsicSizeMeasurer measurer{axis, inner_node_size, estimate_mode};
 
     auto get_estimate = [&](const GridTrack& track, std::optional<float> parent_size) {
         return measurer.estimate(track, parent_size);
@@ -7482,8 +7630,8 @@ template <typename Tree, typename MF>
 void resolve_intrinsic_track_sizes(Tree& tree, MF& measure_fn, AbstractAxis axis,
                                    std::vector<GridTrack>& axis_tracks, std::vector<GridTrack>& other_axis_tracks,
                                    std::vector<GridItem>& items, AvailableSpace axis_available_grid_space,
-                                   Size<std::optional<float>> inner_node_size, bool estimate_is_base_size) {
-    IntrinsicSizeMeasurer measurer{axis, inner_node_size, estimate_is_base_size};
+                                   Size<std::optional<float>> inner_node_size, int estimate_mode) {
+    IntrinsicSizeMeasurer measurer{axis, inner_node_size, estimate_mode};
     auto get_estimate = [&](const GridTrack& track, std::optional<float> parent_size) {
         return measurer.estimate(track, parent_size);
     };
@@ -7880,7 +8028,7 @@ void track_sizing_algorithm(Tree& tree, MF& measure_fn, AbstractAxis axis, std::
                             AlignContent other_axis_alignment, Size<AvailableSpace> available_grid_space,
                             Size<std::optional<float>> inner_node_size, std::vector<GridTrack>& axis_tracks,
                             std::vector<GridTrack>& other_axis_tracks, std::vector<GridItem>& items,
-                            bool estimate_is_base_size, bool has_baseline_aligned_item) {
+                            int estimate_mode, bool has_baseline_aligned_item) {
     // 11.4 Initialise Track sizes
     std::optional<float> percentage_basis = size_opt_get(inner_node_size, axis);
     if (!percentage_basis) percentage_basis = axis_min_size;
@@ -7908,7 +8056,7 @@ void track_sizing_algorithm(Tree& tree, MF& measure_fn, AbstractAxis axis, std::
 
     // Pre-computations for 11.5 Resolve Intrinsic Track Sizes: compute the additional amount to add
     // to each spanned gutter when computing an item's estimated size in the opposite axis
-    IntrinsicSizeMeasurer gutter_measurer{other(axis), inner_node_size, estimate_is_base_size};
+    IntrinsicSizeMeasurer gutter_measurer{other(axis), inner_node_size, estimate_mode};
     auto get_estimate = [&](const GridTrack& track, std::optional<float> parent_size) {
         return gutter_measurer.estimate(track, parent_size);
     };
@@ -7922,7 +8070,7 @@ void track_sizing_algorithm(Tree& tree, MF& measure_fn, AbstractAxis axis, std::
 
     // 11.5 Resolve Intrinsic Track Sizes
     resolve_intrinsic_track_sizes(tree, measure_fn, axis, axis_tracks, other_axis_tracks, items,
-                                  available_grid_space.get(axis), inner_node_size, estimate_is_base_size);
+                                  available_grid_space.get(axis), inner_node_size, estimate_mode);
 
 #ifdef TAFFY_GRID_TRACE
     {
@@ -7955,7 +8103,7 @@ void track_sizing_algorithm(Tree& tree, MF& measure_fn, AbstractAxis axis, std::
 
     // 11.7 Expand Flexible Tracks
     expand_flexible_tracks(tree, measure_fn, axis, axis_tracks, other_axis_tracks, items, axis_min_size, axis_max_size,
-                           axis_available_space_for_expansion, inner_node_size, estimate_is_base_size);
+                           axis_available_space_for_expansion, inner_node_size, estimate_mode);
 
 #ifdef TAFFY_GRID_TRACE
     {
@@ -8120,9 +8268,10 @@ struct ItemAlignmentResult {
 /// Align and size a grid item into its final position
 template <typename Tree, typename MF>
 ItemAlignmentResult align_and_position_item(Tree& tree, MF& measure_fn, NodeId node, uint32_t order,
-                                            Rect<float> grid_area, Size<float> containing_block_size,
+                                            Rect<float> grid_area, Size<std::optional<float>> containing_block_size,
                                             AlignItems container_justify_items, AlignItems container_align_items,
-                                            float baseline_shim, Direction direction) {
+                                            Size<bool> normal_as_start, float baseline_shim,
+                                            Direction direction) {
     Size<float> grid_area_size{grid_area.right - grid_area.left, grid_area.bottom - grid_area.top};
 
     const Style& style = tree.style(node);
@@ -8164,11 +8313,14 @@ ItemAlignmentResult align_and_position_item(Tree& tree, MF& measure_fn, NodeId n
     // Resolve `normal` alignment (the default if alignment is set on neither the parent or the node)
     AlignItems horizontal_alignment = justify_self;
     if (justify_self.keyword == AlignItemsKeyword::Normal) {
-        horizontal_alignment = (inherent_size.width.has_value() || is_replaced) ? AlignItems_START : AlignItems_STRETCH;
+        horizontal_alignment =
+            (normal_as_start.width || inherent_size.width.has_value() || is_replaced) ? AlignItems_START
+                                                                                             : AlignItems_STRETCH;
     }
     AlignItems vertical_alignment = align_self;
     if (align_self.keyword == AlignItemsKeyword::Normal) {
-        vertical_alignment = (inherent_size.height.has_value() || aspect_ratio.has_value() || is_replaced)
+        vertical_alignment = (normal_as_start.height || inherent_size.height.has_value() || aspect_ratio.has_value()
+                              || is_replaced)
                                  ? AlignItems_START
                                  : AlignItems_STRETCH;
     }
@@ -8237,6 +8389,9 @@ ItemAlignmentResult align_and_position_item(Tree& tree, MF& measure_fn, NodeId n
     Size<std::optional<float>> size{width, inherent_size.height};
     size = size.maybe_apply_aspect_ratio(aspect_ratio);
 
+    // A height measured from the item's contents is not definite, so percentages within the item
+    // must not resolve against it.
+    bool height_is_definite = true;
     std::optional<float> height = size.height;
     if (!height) {
         if (keyword_height) {
@@ -8245,6 +8400,7 @@ ItemAlignmentResult align_and_position_item(Tree& tree, MF& measure_fn, NodeId n
             } else if (keyword_measured_size.height) {
                 height = keyword_measured_size.height;
             } else {
+                height_is_definite = false;
                 height = measure_child_axis_size(
                     tree, measure_fn, node, Size<std::optional<float>>{size.width, std::nullopt},
                     Size<std::optional<float>>{containing_block_size.width, containing_block_size.height},
@@ -8261,11 +8417,19 @@ ItemAlignmentResult align_and_position_item(Tree& tree, MF& measure_fn, NodeId n
     size = Size<std::optional<float>>{size.width, height}.maybe_apply_aspect_ratio(aspect_ratio);
     size = size_opt_maybe_clamp(size, min_size, max_size);
 
-    LayoutOutput layout_output = perform_child_layout(
-        tree, measure_fn, node, size,
-        Size<std::optional<float>>{containing_block_size.width, containing_block_size.height},
-        Size<AvailableSpace>{AvailableSpace::definite(grid_area_minus_item_margins_size.width),
-                             AvailableSpace::definite(grid_area_minus_item_margins_size.height)});
+    // Port of `compute_child_layout` with known_dimensions_are_definite (grid/alignment.rs)
+    LayoutInput align_input;
+    align_input.run_mode = RunMode::PerformLayout;
+    align_input.sizing_mode = SizingMode::InherentSize;
+    align_input.axis = RequestedAxis::Both;
+    align_input.known_dimensions = size;
+    align_input.known_dimensions_are_definite = Size<bool>{true, height_is_definite};
+    align_input.parent_size = Size<std::optional<float>>{containing_block_size.width, containing_block_size.height};
+    align_input.available_space = Size<AvailableSpace>{
+        AvailableSpace::definite(grid_area_minus_item_margins_size.width),
+        AvailableSpace::definite(grid_area_minus_item_margins_size.height)};
+    align_input.vertical_margins_are_collapsible = Line_bool_FALSE;
+    LayoutOutput layout_output = tree.compute_node_layout(node, align_input, measure_fn);
 
     Size<std::optional<float>> final_size_opt = size;
     if (!final_size_opt.width) final_size_opt.width = layout_output.size.width;
@@ -8909,8 +9073,10 @@ LayoutOutput compute_grid_layout(Tree& tree, NodeId node, LayoutInput inputs, MF
 
         Size<float> area_size{grid_area.right - grid_area.left, grid_area.bottom - grid_area.top};
         ItemAlignmentResult result =
-            align_and_position_item(tree, measure_fn, item.node, static_cast<uint32_t>(index), grid_area, area_size,
-                                    justify_items, align_items, item.baseline_shim, direction);
+            align_and_position_item(
+            tree, measure_fn, item.node, static_cast<uint32_t>(index), grid_area,
+            Size<std::optional<float>>{std::optional<float>(area_size.width), std::optional<float>(area_size.height)},
+            justify_items, align_items, Size<bool>{false, false}, item.baseline_shim, direction);
         item.y_position = result.y_position;
         item.height = result.height;
         item.baseline = result.baseline;
@@ -9006,6 +9172,1886 @@ LayoutOutput compute_grid_layout(Tree& tree, NodeId node, LayoutInput inputs, MF
     return output;
 }
 
+// ===========================================================================
+// Section 15b-2: Grid Lanes (css-grid-3)
+// Ref: src/compute/grid/lanes.rs
+// ===========================================================================
+#ifdef TAFFY_GRID_LANES
+
+/// Grid-axis lane placement of a single in-flow grid lanes item (1-indexed grid lines)
+struct DetailedGridLanesItemInfo {
+    /// Start line in the grid axis (1-indexed)
+    uint16_t start{0};
+    /// End line in the grid axis (1-indexed)
+    uint16_t end{0};
+
+    static DetailedGridLanesItemInfo from_grid_item(const GridItem& grid_item, AbstractAxis grid_axis) {
+        auto indexes = grid_item.placement_indexes(grid_axis);
+        return {static_cast<uint16_t>(indexes.start / 2 + 1), static_cast<uint16_t>(indexes.end / 2 + 1)};
+    }
+};
+
+/// Resolve a sorted pair of origin-zero grid lines for an absolutely positioned box
+inline Line<std::optional<OriginZeroLine>> lanes_resolve_absolutely_positioned_grid_tracks(
+    const Line<OriginZeroGridPlacement>& placement) {
+    using GP = OriginZeroGridPlacement;
+    if (placement.start.kind == GP::LineKind && placement.end.kind == GP::LineKind) {
+        const OriginZeroLine a = placement.start.line_value;
+        const OriginZeroLine b = placement.end.line_value;
+        if (a == b) {
+            return {std::optional<OriginZeroLine>(a),
+                    std::optional<OriginZeroLine>(OriginZeroLine{static_cast<int16_t>(a.value + 1)})};
+        }
+        return {std::optional<OriginZeroLine>(OriginZeroLine{static_cast<int16_t>(std::min(a.value, b.value))}),
+                std::optional<OriginZeroLine>(OriginZeroLine{static_cast<int16_t>(std::max(a.value, b.value))})};
+    }
+    if (placement.start.kind == GP::LineKind && placement.end.kind == GP::SpanKind) {
+        return {std::optional<OriginZeroLine>(placement.start.line_value),
+                std::optional<OriginZeroLine>(OriginZeroLine{static_cast<int16_t>(
+                    placement.start.line_value.value + static_cast<int16_t>(placement.end.span_value))})};
+    }
+    if (placement.start.kind == GP::LineKind) {
+        return {std::optional<OriginZeroLine>(placement.start.line_value), std::nullopt};
+    }
+    if (placement.start.kind == GP::SpanKind && placement.end.kind == GP::LineKind) {
+        return {std::optional<OriginZeroLine>(OriginZeroLine{static_cast<int16_t>(
+                    placement.end.line_value.value - static_cast<int16_t>(placement.start.span_value))}),
+                std::optional<OriginZeroLine>(placement.end.line_value)};
+    }
+    if (placement.end.kind == GP::LineKind) {
+        return {std::nullopt, std::optional<OriginZeroLine>(placement.end.line_value)};
+    }
+    return {std::nullopt, std::nullopt};
+}
+
+/// A track edge for a grid line, excluding gutters that overlap across a collapsed-track run
+inline float lanes_absolute_track_edge(const DetailedGridTracksInfo& tracks, size_t index, bool is_start,
+                                       bool is_reversed) {
+    if (tracks.positions.empty()) return 0.0f;
+    const std::pair<size_t, size_t>* range = nullptr;
+    for (const auto& r : tracks.collapsed_tracks) {
+        if (r.second <= index) continue;
+        if (index >= r.first) range = &r;
+        break;
+    }
+    size_t position_index = index;
+    if (range != nullptr) {
+        std::optional<size_t> adjacent;
+        if (is_start) {
+            adjacent = range->second;
+        } else if (range->first > 0) {
+            adjacent = range->first - 1;
+        }
+        if (adjacent.has_value() && *adjacent < tracks.positions.size()) position_index = *adjacent;
+    }
+    if (position_index >= tracks.positions.size()) position_index = tracks.positions.size() - 1;
+    const Line<float>& track = tracks.positions[position_index];
+    return (is_start != is_reversed) ? track.start : track.end;
+}
+
+/// Resolve an absolute placement in one axis to physical start/end coordinates
+/// (port of `DetailedGridTracksInfo::resolve_absolute_grid_axis`)
+inline Line<float> resolve_lanes_absolute_grid_axis(const DetailedGridTracksInfo& tracks,
+                                                    const Line<GridPlacement>& placement,
+                                                    const NamedLineResolver& resolver, GridAreaAxis axis,
+                                                    float padding_start, float padding_end, bool is_reversed) {
+    const TrackCounts counts{tracks.negative_implicit_tracks, tracks.explicit_tracks,
+                             tracks.positive_implicit_tracks};
+    const int16_t min_line = static_cast<int16_t>(-static_cast<int16_t>(counts.negative_implicit));
+    const int16_t max_line = static_cast<int16_t>(counts.explicit_ + counts.positive_implicit);
+
+    const Line<NonNamedGridPlacement> non_named = resolver.resolve_line_names(placement, axis);
+    const Line<OriginZeroGridPlacement> oz =
+        into_origin_zero_placement(non_named, tracks.explicit_tracks);
+    const Line<std::optional<OriginZeroLine>> sorted = lanes_resolve_absolutely_positioned_grid_tracks(oz);
+
+    auto to_position_index = [&](const std::optional<OriginZeroLine>& line) -> std::optional<size_t> {
+        if (!line.has_value()) return std::nullopt;
+        if (line->value < min_line || line->value > max_line) return std::nullopt;
+        const int32_t doubled =
+            2 * (static_cast<int32_t>(line->value) + static_cast<int32_t>(counts.negative_implicit));
+        return static_cast<size_t>(std::max<int32_t>(0, doubled)) / 2;
+    };
+    const std::optional<size_t> start_index = to_position_index(sorted.start);
+    const std::optional<size_t> end_index = to_position_index(sorted.end);
+
+    float start_position;
+    if (start_index.has_value()) {
+        if (*start_index < tracks.positions.size()) {
+            start_position = lanes_absolute_track_edge(tracks, *start_index, true, is_reversed);
+        } else if (!tracks.positions.empty()) {
+            start_position = is_reversed ? tracks.positions.back().start : tracks.positions.back().end;
+        } else if (tracks.empty_axis_line.has_value()) {
+            start_position = *tracks.empty_axis_line;
+        } else {
+            start_position = is_reversed ? padding_end : padding_start;
+        }
+    } else {
+        start_position = is_reversed ? padding_end : padding_start;
+    }
+
+    float end_position;
+    if (end_index.has_value()) {
+        if (*end_index >= 1 && (*end_index - 1) < tracks.positions.size()) {
+            end_position = lanes_absolute_track_edge(tracks, *end_index - 1, false, is_reversed);
+        } else if (!tracks.positions.empty()) {
+            end_position = is_reversed ? tracks.positions.front().end : tracks.positions.front().start;
+        } else if (tracks.empty_axis_line.has_value()) {
+            end_position = *tracks.empty_axis_line;
+        } else {
+            end_position = is_reversed ? padding_start : padding_end;
+        }
+    } else {
+        end_position = is_reversed ? padding_start : padding_end;
+    }
+
+    if (is_reversed) return Line<float>{std::min(start_position, end_position), start_position};
+    return Line<float>{start_position, std::max(start_position, end_position)};
+}
+
+/// Detailed layout information from computing a Grid Lanes container.
+///
+/// Unlike `DetailedGridInfo`, a Grid Lanes container has tracks in only one axis (`grid_axis`); the
+/// perpendicular stacking axis has no tracks or grid lines.
+struct DetailedGridLanesInfo {
+    /// The axis that has grid tracks (`Horizontal` for column lanes, `Vertical` for row lanes)
+    AbsoluteAxis grid_axis{AbsoluteAxis::Horizontal};
+    /// Computed track positions, counts, and line names along `grid_axis`
+    DetailedGridTracksInfo tracks{};
+    /// Grid-axis lane placement of each in-flow item, in document order
+    std::vector<DetailedGridLanesItemInfo> items{};
+    /// Line-name resolver used to resolve the grid-axis placements of absolutely positioned children
+    NamedLineResolver resolver{};
+
+    /// The row tracks if this is a row-lanes container, or nullptr for column lanes
+    const DetailedGridTracksInfo* rows() const {
+        return grid_axis == AbsoluteAxis::Vertical ? &tracks : nullptr;
+    }
+    /// The column tracks if this is a column-lanes container, or nullptr for row lanes
+    const DetailedGridTracksInfo* columns() const {
+        return grid_axis == AbsoluteAxis::Horizontal ? &tracks : nullptr;
+    }
+
+    std::string grid_template_rows(float zoom = 1.0f) const {
+        return rows() ? tracks.to_track_list_string(zoom) : std::string("none");
+    }
+    std::string grid_template_columns(float zoom = 1.0f) const {
+        return columns() ? tracks.to_track_list_string(zoom) : std::string("none");
+    }
+
+    /// Resolve the physical grid area for an absolutely positioned box from its grid placement.
+    /// Placements in `grid_axis` resolve against `tracks`; placements in the trackless stacking
+    /// axis always resolve to the container's full padding box. The padding box and returned area
+    /// use coordinates relative to the container's border box.
+    Rect<float> resolve_absolute_grid_area(const Line<GridPlacement>& grid_row,
+                                           const Line<GridPlacement>& grid_column, Direction direction,
+                                           Rect<float> padding_box) const {
+        if (grid_axis == AbsoluteAxis::Horizontal) {
+            const Line<float> columns = resolve_lanes_absolute_grid_axis(
+                tracks, grid_column, resolver, GridAreaAxis::Column, padding_box.left, padding_box.right,
+                direction == Direction::Rtl);
+            return Rect<float>{columns.start, columns.end, padding_box.top, padding_box.bottom};
+        }
+        const Line<float> rows = resolve_lanes_absolute_grid_axis(
+            tracks, grid_row, resolver, GridAreaAxis::Row, padding_box.top, padding_box.bottom, false);
+        return Rect<float>{padding_box.left, padding_box.right, rows.start, rows.end};
+    }
+};
+
+// Detect (at compile time) whether the tree type exposes `set_detailed_grid_lanes_info`
+template <typename T, typename = void>
+struct has_set_detailed_grid_lanes_info : std::false_type {};
+template <typename T>
+struct has_set_detailed_grid_lanes_info<
+    T, std::void_t<decltype(std::declval<T&>().set_detailed_grid_lanes_info(
+           std::declval<NodeId>(), std::declval<const DetailedGridLanesInfo&>()))>> : std::true_type {};
+
+// --- Grid item helpers used by grid lanes (Ref: src/compute/grid/types/grid_item.rs) ---
+
+/// Resolve the item's padding + border sums in both axes against the grid area
+inline Size<float> item_padding_border_size(const GridItem& item, Size<std::optional<float>> grid_area_size) {
+    Rect<float> padding = resolve_or_zero_rect(item.padding, grid_area_size.width);
+    Rect<float> border = resolve_or_zero_rect(item.border, grid_area_size.width);
+    return (padding + border).sum_axes();
+}
+
+/// The part of the item's minimum contribution that does not depend on the tracks it spans: its
+/// preferred size if definite, else its minimum size if definite, else zero for scroll containers.
+/// nullopt means the automatic minimum size applies.
+template <typename Tree, typename MF>
+std::optional<float> item_explicit_minimum_contribution(Tree& tree, MF& measure_fn, GridItem& item,
+                                                        AbstractAxis axis, Size<std::optional<float>> grid_area_size,
+                                                        Size<float> padding_border_size) {
+    (void)tree;
+    (void)measure_fn;
+    Size<float> box_sizing_adjustment =
+        (item.box_sizing == BoxSizing::ContentBox) ? padding_border_size : Size<float>{0.0f, 0.0f};
+    Size<std::optional<float>> preferred = size_opt_maybe_add(
+        maybe_resolve_size(item.size, grid_area_size).maybe_apply_aspect_ratio(item.aspect_ratio),
+        box_sizing_adjustment);
+    if (auto preferred_axis = size_opt_get(preferred, axis)) {
+        float size = *preferred_axis;
+        Dimension min_style = item.min_size.get(axis);
+        Dimension max_style = item.max_size.get(axis);
+        if (min_style.is_auto() && max_style.is_auto()) return size;
+        auto basis = size_opt_get(grid_area_size, axis);
+        auto max_basis = item.is_replaced ? (basis ? basis : std::optional<float>(0.0f)) : basis;
+        float adjustment = box_sizing_adjustment.get(axis);
+        std::optional<float> min_size = maybe_resolve(min_style, basis);
+        std::optional<float> max_size = maybe_resolve(max_style, max_basis);
+        if (min_size) *min_size += adjustment;
+        if (max_size) *max_size += adjustment;
+        return maybe_clamp_f32(size, min_size, max_size);
+    }
+    // A preferred size that is a sizing keyword other than `stretch` does not behave as auto, so
+    // the minimum contribution is the min-content contribution.
+    Dimension axis_size_style = item.size.get(axis);
+    if (axis_size_style.is_sizing_keyword() && !axis_size_style.is_stretch()) {
+        return item_min_content_contribution_cached(tree, measure_fn, item, axis, grid_area_size, grid_area_size);
+    }
+    // A minimum size resolved against the grid area (indefinite resolved against zero)
+    Size<std::optional<float>> min_basis{grid_area_size.width.value_or(0.0f), grid_area_size.height.value_or(0.0f)};
+    Size<std::optional<float>> min_resolved{maybe_resolve(item.min_size.width, min_basis.width),
+                                            maybe_resolve(item.min_size.height, min_basis.height)};
+    min_resolved = min_resolved.maybe_apply_aspect_ratio(item.aspect_ratio);
+    min_resolved = size_opt_maybe_add(min_resolved, box_sizing_adjustment);
+    if (auto resolved = size_opt_get(min_resolved, axis)) return *resolved;
+    if (is_scroll_container(item.overflow.get(axis))) return 0.0f;
+    return std::nullopt;
+}
+
+/// Convert origin-zero coordinates track placement into grid track vector indexes
+inline void resolve_item_track_indexes(std::vector<GridItem>& items, TrackCounts column_counts,
+                                       TrackCounts row_counts) {
+    for (GridItem& item : items) {
+        item.column_indexes = Line<uint16_t>{oz_line_to_track_vec_index(item.column.start, column_counts),
+                                             oz_line_to_track_vec_index(item.column.end, column_counts)};
+        item.row_indexes = Line<uint16_t>{oz_line_to_track_vec_index(item.row.start, row_counts),
+                                          oz_line_to_track_vec_index(item.row.end, row_counts)};
+    }
+}
+
+/// Determine (in each axis) whether each item crosses any flexible or intrinsic tracks
+inline void determine_if_item_crosses_flexible_or_intrinsic_tracks(std::vector<GridItem>& items,
+                                                                  const std::vector<GridTrack>& columns,
+                                                                  const std::vector<GridTrack>& rows) {
+    for (GridItem& item : items) {
+        auto col_range = item.track_range_excluding_lines(AbstractAxis::Inline);
+        auto row_range = item.track_range_excluding_lines(AbstractAxis::Block);
+        item.crosses_flexible_column = false;
+        item.crosses_intrinsic_column = false;
+        for (size_t i = col_range.first; i < col_range.second; ++i) {
+            if (columns[i].is_flexible()) item.crosses_flexible_column = true;
+            if (columns[i].has_intrinsic_sizing_function()) item.crosses_intrinsic_column = true;
+        }
+        item.crosses_flexible_row = false;
+        item.crosses_intrinsic_row = false;
+        for (size_t i = row_range.first; i < row_range.second; ++i) {
+            if (rows[i].is_flexible()) item.crosses_flexible_row = true;
+            if (rows[i].has_intrinsic_sizing_function()) item.crosses_intrinsic_row = true;
+        }
+    }
+}
+
+// --- Lane placement state ---------------------------------------------------
+
+/// Where an item ended up in the grid axis and the stacking axis
+struct LanePlacement {
+    /// Index of the item's first grid-axis track
+    size_t start_track{0};
+    /// Number of grid-axis tracks spanned
+    size_t span{0};
+    /// Stacking-axis offset of the item's margin box from the container's content box start
+    float position{0.0f};
+    /// Stacking-axis size of the item's margin box (floored at zero)
+    float outer_size{0.0f};
+    /// Free space after the item's margin box and gutter, up to the next item in every spanned track
+    /// or the content box end: the stacking-axis alignment container minus the alignment subject.
+    /// Infinite until known.
+    float alignment_space{std::numeric_limits<float>::infinity()};
+};
+
+/// A skipped space in a track and the item placed directly before it, which may align into it
+struct Opening {
+    /// Stacking-axis range of the skipped space
+    Line<float> range{0.0f, 0.0f};
+    /// Index of the item placed directly before the space, if it was placed by normal placement or backfilling
+    std::optional<size_t> item_above{std::nullopt};
+    /// Index of the next skipped space in the track that is larger than this one (if any)
+    std::optional<size_t> next_larger{std::nullopt};
+
+    float size() const { return range.end - range.start; }
+};
+
+/// Outcome of carving a backfilled item out of a track's openings
+struct OccupyOutcome {
+    enum class Kind { Skipped, OpenEnd } kind{Kind::OpenEnd};
+    /// Item placed directly before the skipped space, if any
+    std::optional<size_t> item_above{std::nullopt};
+    /// End of any remaining skipped space below the carved range (Skipped only; nullopt if filled flush)
+    std::optional<float> below_end{std::nullopt};
+};
+
+/// A span of tracks has no position before `position` at which an item of size `extent` or larger
+/// fits into an opening of every track.
+struct SearchBound {
+    /// The number of tracks in the span
+    size_t span{0};
+    /// The smallest item size the bound applies to
+    float extent{0.0f};
+    /// The position before which no such item fits
+    float position{0.0f};
+};
+
+/// Per-track stacking-axis placement state
+struct TrackState {
+    /// Start of the open end of the track (the track's running position)
+    float running_position{0.0f};
+    /// The item placed last in the track before the open end
+    std::optional<size_t> last_item{std::nullopt};
+    /// Bounded skipped spaces, in stacking-axis order (populated only when `dense` packing is on)
+    std::vector<Opening> skipped{};
+    /// Indexes of the skipped spaces that have no larger one after them, in stacking-axis order
+    std::vector<size_t> largest_skipped{};
+    /// How far dense packing has searched the spans that start at this track
+    std::vector<SearchBound> search_bounds{};
+
+    /// The lowest position at or after `position` at which an item of size `extent` fits into one
+    /// of the track's openings, and whether that opening is a skipped space
+    std::pair<float, bool> first_fit(float position, float extent) const {
+        size_t lo = 0, hi = skipped.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (skipped[mid].range.end < position) lo = mid + 1;
+            else hi = mid;
+        }
+        size_t index = lo;
+        while (index < skipped.size()) {
+            const Opening& opening = skipped[index];
+            float start = std::max(opening.range.start, position);
+            if (opening.range.end - start >= extent) return {start, true};
+            if (opening.size() >= extent) {
+                index += 1;
+            } else if (opening.next_larger.has_value()) {
+                index = *opening.next_larger;
+            } else {
+                break;
+            }
+        }
+        return {std::max(running_position, position), false};
+    }
+
+    /// Record a skipped space that comes after all of the others
+    void push_skipped(Line<float> range, std::optional<size_t> item_above) {
+        skipped.push_back(Opening{range, item_above, std::nullopt});
+        link_skipped(skipped.size() - 1);
+    }
+
+    /// Point the skipped spaces before `index` that have no larger one after them at the space at `index`
+    void link_skipped(size_t index) {
+        float size = skipped[index].size();
+        skipped[index].next_larger = std::nullopt;
+        while (!largest_skipped.empty() && skipped[largest_skipped.back()].size() < size) {
+            size_t smaller = largest_skipped.back();
+            skipped[smaller].next_larger = index;
+            largest_skipped.pop_back();
+        }
+        largest_skipped.push_back(index);
+    }
+
+    /// Point each skipped space at the next larger one
+    void relink_skipped() {
+        largest_skipped.clear();
+        for (size_t index = 0; index < skipped.size(); ++index) link_skipped(index);
+    }
+
+    /// Record the skipped space between the track's running position and `position` (if any) when
+    /// `dense` is on, advance the running position, and return the previous item at the open end
+    std::optional<size_t> place(float position, float new_running_position, size_t item, bool dense) {
+        std::optional<size_t> previous = last_item;
+        if (dense && running_position < position) {
+            push_skipped(Line<float>{running_position, position}, previous);
+        }
+        running_position = new_running_position;
+        last_item = item;
+        return previous;
+    }
+
+    /// Carve the range `start..start + extent` of `item` out of the opening that contains it
+    OccupyOutcome occupy(float start, float extent, size_t item) {
+        float end = start + extent;
+        size_t lo = 0, hi = skipped.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (skipped[mid].range.end < end) lo = mid + 1;
+            else hi = mid;
+        }
+        size_t index = lo;
+        if (index < skipped.size() && skipped[index].range.start <= start) {
+            Opening opening = skipped[index];
+            std::optional<float> below_end =
+                (end < opening.range.end) ? std::optional<float>(opening.range.end) : std::nullopt;
+            if (opening.range.start < start) {
+                skipped[index].range.end = start;
+                if (below_end.has_value()) {
+                    Line<float> range{end, *below_end};
+                    skipped.insert(skipped.begin() + static_cast<ptrdiff_t>(index + 1),
+                                   Opening{range, item, std::nullopt});
+                }
+            } else if (below_end.has_value()) {
+                skipped[index].range.start = end;
+                skipped[index].item_above = item;
+            } else {
+                skipped.erase(skipped.begin() + static_cast<ptrdiff_t>(index));
+            }
+            relink_skipped();
+            return OccupyOutcome{OccupyOutcome::Kind::Skipped, opening.item_above, below_end};
+        }
+        std::optional<size_t> previous = last_item;
+        if (running_position < start) {
+            push_skipped(Line<float>{running_position, start}, previous);
+        }
+        running_position = end;
+        last_item = item;
+        return OccupyOutcome{OccupyOutcome::Kind::OpenEnd, previous, std::nullopt};
+    }
+};
+
+/// Largest running position among the tracks `start..start + span`
+inline float max_running_position(const std::vector<TrackState>& tracks, size_t start, size_t span) {
+    float result = 0.0f;
+    for (size_t i = start; i < start + span; ++i) result = std::max(result, tracks[i].running_position);
+    return result;
+}
+
+/// Collect into `positions` each start line whose `span` tracks are all uncollapsed, along with the
+/// largest running position among those tracks.
+inline void uncollapsed_span_positions(const std::vector<TrackState>& tracks,
+                                       const std::vector<GridTrack>& grid_axis_tracks, size_t span,
+                                       std::vector<std::pair<size_t, float>>& positions,
+                                       std::vector<size_t>& window) {
+    positions.clear();
+    window.clear();
+    size_t window_start = 0;
+    size_t collapsed_count = 0;
+    for (size_t index = 0; index < tracks.size(); ++index) {
+        const TrackState& track = tracks[index];
+        while (window.size() > window_start
+               && tracks[window[window.size() - 1]].running_position <= track.running_position) {
+            window.pop_back();
+        }
+        window.push_back(index);
+        collapsed_count += grid_axis_tracks[2 * index + 1].is_collapsed ? 1u : 0u;
+        if (index + 1 < span) continue;
+        size_t start = index + 1 - span;
+        if (window[window_start] < start) window_start += 1;
+        if (collapsed_count == 0) {
+            positions.emplace_back(start, std::max(0.0f, tracks[window[window_start]].running_position));
+        }
+        collapsed_count -= grid_axis_tracks[2 * start + 1].is_collapsed ? 1u : 0u;
+    }
+}
+
+/// The total base size of the `span` tracks starting at `start` (gutters excluded)
+inline float spanned_track_size(const std::vector<GridTrack>& grid_axis_tracks, size_t start, size_t span) {
+    float sum = 0.0f;
+    for (size_t i = 2 * start + 1; i < 2 * (start + span); ++i) sum += grid_axis_tracks[i].base_size;
+    return sum;
+}
+
+/// The physical extent of the grid area covering the `span` aligned grid-axis tracks starting at `start`
+inline Line<float> grid_axis_area(const std::vector<GridTrack>& grid_axis_tracks, size_t start, size_t span,
+                                  bool reversed) {
+    size_t start_index = 2 * start;
+    size_t end_index = 2 * (start + span);
+    if (reversed) {
+        return Line<float>{grid_axis_tracks[end_index - 1].offset, grid_axis_tracks[start_index].offset};
+    }
+    return Line<float>{grid_axis_tracks[start_index + 1].offset, grid_axis_tracks[end_index].offset};
+}
+
+/// Whether the size that an item contributes to a horizontal stacking axis depends on the container's width
+inline bool inline_size_uses_percentage(const GridItem& item) {
+    return item.size.width.uses_percentage() || item.min_size.width.uses_percentage()
+           || item.max_size.width.uses_percentage() || item.margin.left.uses_percentage()
+           || item.margin.right.uses_percentage() || item.margin.top.uses_percentage()
+           || item.margin.bottom.uses_percentage() || item.padding.left.uses_percentage()
+           || item.padding.right.uses_percentage() || item.padding.top.uses_percentage()
+           || item.padding.bottom.uses_percentage();
+}
+
+/// Point an auto-placed item at the `span` grid-axis tracks starting at `start`
+inline void set_item_grid_axis_lines(GridItem& item, AbstractAxis grid_axis, TrackCounts grid_axis_counts,
+                                     size_t start, size_t span) {
+    Line<OriginZeroLine> lines{grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(start)),
+                               grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(start + span))};
+    Line<uint16_t> indexes{static_cast<uint16_t>(2 * start), static_cast<uint16_t>(2 * (start + span))};
+    if (grid_axis == AbstractAxis::Inline) {
+        item.column = lines;
+        item.column_indexes = indexes;
+    } else {
+        item.row = lines;
+        item.row_indexes = indexes;
+    }
+}
+
+/// The lowest stacking-axis position, no further than `max_position`, at which an item of size
+/// `extent` fits into an opening of every one of the `span` tracks starting at `start`.
+/// Positions at which every track is at its open end do not count.
+inline std::optional<float> lowest_opening_in_span(std::vector<TrackState>& tracks, size_t start, size_t span,
+                                                   float extent, float max_position) {
+    std::optional<size_t> bound_index;
+    for (size_t i = 0; i < tracks[start].search_bounds.size(); ++i) {
+        if (tracks[start].search_bounds[i].span == span) {
+            bound_index = i;
+            break;
+        }
+    }
+    std::optional<SearchBound> bound =
+        bound_index.has_value() ? std::optional<SearchBound>(tracks[start].search_bounds[*bound_index])
+                                : std::nullopt;
+    float resume = (bound.has_value() && bound->extent <= extent) ? bound->position : 0.0f;
+
+    float position = resume;
+    std::optional<float> result;
+    for (;;) {
+        float next_position = position;
+        bool in_skipped_space = false;
+        for (size_t i = start; i < start + span; ++i) {
+            auto fit = tracks[i].first_fit(next_position, extent);
+            next_position = fit.first;
+            in_skipped_space = in_skipped_space || fit.second;
+        }
+        bool is_settled = next_position == position;
+        position = next_position;
+        if (position > max_position) {
+            result = std::nullopt;
+            break;
+        }
+        if (is_settled) {
+            result = in_skipped_space ? std::optional<float>(position) : std::nullopt;
+            break;
+        }
+    }
+
+    // A search that resumed from the bound and got no further has nothing to add to it
+    if (position > resume || !bound.has_value() || extent < bound->extent) {
+        SearchBound new_bound{span, extent, position};
+        if (bound_index.has_value()) {
+            tracks[start].search_bounds[*bound_index] = new_bound;
+        } else {
+            tracks[start].search_bounds.push_back(new_bound);
+        }
+    }
+    return result;
+}
+
+/// Step 4 of the grid lanes layout algorithm: the highest skipped space the item fits into whose
+/// tracks have the same total size as its normal placement, preferring the start-most of those
+/// within the tie threshold. Returns the start track and position.
+inline std::optional<std::pair<size_t, float>> find_dense_placement(
+    std::vector<TrackState>& tracks, const std::vector<GridTrack>& grid_axis_tracks, size_t normal_start,
+    size_t span, bool is_definite, float extent, float normal_position, float tie_threshold,
+    std::vector<std::pair<size_t, float>>& openings) {
+    float normal_track_size = spanned_track_size(grid_axis_tracks, normal_start, span);
+    size_t candidate_start = is_definite ? normal_start : 0;
+    size_t candidate_end = is_definite ? normal_start : (tracks.size() - span);
+    openings.clear();
+    for (size_t start = candidate_start; start <= candidate_end; ++start) {
+        if (!is_definite) {
+            bool any_collapsed = false;
+            for (size_t track = start; track < start + span; ++track) {
+                if (grid_axis_tracks[2 * track + 1].is_collapsed) {
+                    any_collapsed = true;
+                    break;
+                }
+            }
+            if (any_collapsed) continue;
+        }
+        if (spanned_track_size(grid_axis_tracks, start, span) != normal_track_size) continue;
+        std::optional<float> position = lowest_opening_in_span(tracks, start, span, extent, normal_position);
+        if (position.has_value()) openings.emplace_back(start, *position);
+    }
+    float highest = std::numeric_limits<float>::infinity();
+    for (auto& entry : openings) highest = std::min(highest, entry.second);
+    for (auto& entry : openings) {
+        size_t start = entry.first;
+        float position = entry.second;
+        if (position <= highest + tie_threshold
+            && (position < normal_position || (position == normal_position && start < normal_start))) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
+/// An item placed at `position` bounds the stacking-axis alignment container of the item placed before it
+inline void close_alignment_space(std::vector<LanePlacement>& lane_placements,
+                                  std::optional<size_t> previous, float position, float stacking_gap) {
+    if (previous.has_value()) {
+        LanePlacement& prev = lane_placements[*previous];
+        float space = position - stacking_gap - (prev.position + prev.outer_size);
+        prev.alignment_space = std::min(prev.alignment_space, space);
+    }
+}
+
+/// Measure the first baseline of each item that is baseline-aligned in the block axis, as the
+/// distance from the top of its margin box.
+template <typename Tree, typename MF>
+std::vector<std::optional<float>> measure_margin_box_baselines(Tree& tree, MF& measure_fn,
+                                                               const std::vector<GridItem>& items,
+                                                               Size<std::optional<float>> inner_node_size) {
+    std::vector<std::optional<float>> baselines;
+    baselines.reserve(items.size());
+    for (const GridItem& item : items) {
+        if (item.participates_in_baseline_alignment()) {
+            LayoutOutput output = perform_child_layout(
+                tree, measure_fn, item.node, Size<std::optional<float>>{}, inner_node_size,
+                Size<AvailableSpace>{AvailableSpace::max_content(), AvailableSpace::max_content()});
+            float height = output.size.height;
+            float baseline = child_first_baseline(output.baselines.first, height, item.overflow.y).value_or(height);
+            baselines.push_back(baseline + resolve_or_zero(item.margin.top, inner_node_size.width));
+        } else {
+            baselines.push_back(std::nullopt);
+        }
+    }
+    return baselines;
+}
+
+/// Shim the baseline-aligned items so that the baselines of those starting in the same track line up.
+template <typename StartTrackFn>
+void shim_baseline_aligned_items(std::vector<GridItem>& items,
+                                 const std::vector<std::optional<float>>& margin_box_baselines, size_t track_count,
+                                 StartTrackFn start_track) {
+    float unplaced_baseline = -std::numeric_limits<float>::infinity();
+    std::vector<float> track_baselines(track_count, -std::numeric_limits<float>::infinity());
+    for (size_t index = 0; index < margin_box_baselines.size(); ++index) {
+        if (!margin_box_baselines[index].has_value()) continue;
+        float baseline = *margin_box_baselines[index];
+        std::optional<size_t> track = start_track(items[index], index);
+        float& group_baseline = track.has_value() ? track_baselines[*track] : unplaced_baseline;
+        group_baseline = std::max(group_baseline, baseline);
+    }
+    float any_track_baseline = unplaced_baseline;
+    for (float b : track_baselines) any_track_baseline = std::max(any_track_baseline, b);
+    for (size_t index = 0; index < margin_box_baselines.size(); ++index) {
+        if (!margin_box_baselines[index].has_value()) continue;
+        float baseline = *margin_box_baselines[index];
+        GridItem& item = items[index];
+        std::optional<size_t> track = start_track(item, index);
+        float group_baseline = track.has_value() ? std::max(track_baselines[*track], unplaced_baseline)
+                                                 : any_track_baseline;
+        item.baseline_shim = group_baseline - baseline;
+        item.known_dimensions_cache = std::nullopt;
+    }
+}
+
+/// Exchange the first `count` items of `items[start..]` with the last `count` items
+inline void swap_leading_and_trailing_items(std::vector<GridItem>& items, size_t start, size_t count) {
+    if (count == 0) return;
+    size_t len = items.size() - start;
+    for (size_t i = 0; i < count; ++i) {
+        std::swap(items[start + i], items[start + len - count + i]);
+    }
+}
+
+/// Aggregated content-based automatic minimum for a span group before the fixed-track limit clamp.
+struct ContentMinimum {
+    /// Largest outer content-based minimum (`content_minimum + margin`)
+    float outer_contribution{0.0f};
+    /// Largest effective clamp floor (`min(content_minimum, padding_border) + margin`)
+    float outer_floor{0.0f};
+};
+
+/// The largest grid-axis size contributions (margins included) of the auto-placed items sharing a span.
+struct ItemGroup {
+    /// Node of one of the group's items. Never laid out: virtual items' contribution caches are pre-filled.
+    NodeId node{};
+    /// Grid-axis span shared by the items
+    uint16_t span{0};
+    /// Largest min-content contribution
+    float min_content{0.0f};
+    /// Largest max-content contribution. Zero if track sizing does not use it.
+    float max_content{0.0f};
+    /// Largest minimum contribution among items whose minimum does not depend on the spanned tracks
+    float explicit_minimum{0.0f};
+    /// Largest content-based automatic minimum among items whose minimum depends on the spanned tracks
+    std::optional<ContentMinimum> content_minimum{std::nullopt};
+
+    /// Resolve the group's automatic minimum contribution for a virtual item spanning `item`'s tracks
+    template <typename Tree>
+    float resolve_minimum(Tree& tree, GridItem& item, AbstractAxis grid_axis,
+                          const std::vector<GridTrack>& grid_axis_tracks,
+                          Size<std::optional<float>> inner_node_size) const {
+        (void)tree;
+        auto range = item.track_range_excluding_lines(grid_axis);
+        bool spans_auto_min_track = false;
+        for (size_t i = range.first; i < range.second; ++i) {
+            if (cl_min_behaves_as_auto(grid_axis_tracks[i].min_track_sizing_function,
+                                       size_opt_get(inner_node_size, grid_axis))) {
+                spans_auto_min_track = true;
+                break;
+            }
+        }
+        bool only_span_one_track = (range.second - range.first) == 1;
+        bool any_fr = false;
+        for (size_t i = range.first; i < range.second; ++i) {
+            if (grid_axis_tracks[i].max_track_sizing_function.is_fr()) {
+                any_fr = true;
+                break;
+            }
+        }
+        bool use_content_based_minimum = spans_auto_min_track && (only_span_one_track || !any_fr);
+        if (content_minimum.has_value() && use_content_based_minimum) {
+            std::optional<float> limit =
+                spanned_fixed_track_limit(item, grid_axis, grid_axis_tracks, size_opt_get(inner_node_size, grid_axis));
+            float clamped = content_minimum->outer_contribution;
+            if (limit.has_value()) {
+                clamped = std::min(content_minimum->outer_contribution,
+                                   std::max(*limit, content_minimum->outer_floor));
+            }
+            return std::max(explicit_minimum, clamped);
+        }
+        return explicit_minimum;
+    }
+
+    /// Synthesize the group's virtual item for the grid-axis tracks `grid_axis_lines`.
+    template <typename Tree>
+    GridItem virtual_item(Tree& tree, AbstractAxis grid_axis, const std::vector<GridTrack>& grid_axis_tracks,
+                          Line<OriginZeroLine> grid_axis_lines, Line<uint16_t> grid_axis_indexes,
+                          Line<OriginZeroLine> stacking_axis_lines,
+                          Size<std::optional<float>> inner_node_size) const {
+        Line<uint16_t> stacking_axis_indexes{0, 2};
+        GridItem item;
+        item.node = node;
+        item.source_order = std::numeric_limits<uint16_t>::max();
+        if (grid_axis == AbstractAxis::Inline) {
+            item.row = stacking_axis_lines;
+            item.column = grid_axis_lines;
+            item.row_indexes = stacking_axis_indexes;
+            item.column_indexes = grid_axis_indexes;
+        } else {
+            item.row = grid_axis_lines;
+            item.column = stacking_axis_lines;
+            item.row_indexes = grid_axis_indexes;
+            item.column_indexes = stacking_axis_indexes;
+        }
+        item.is_compressible_replaced = false;
+        item.is_replaced = false;
+        item.overflow = Point<Overflow>{Overflow::Visible, Overflow::Visible};
+        item.box_sizing = BoxSizing::BorderBox;
+        item.size = Size<Dimension>{Dimension::auto_(), Dimension::auto_()};
+        item.min_size = Size<Dimension>{Dimension::auto_(), Dimension::auto_()};
+        item.max_size = Size<Dimension>{Dimension::auto_(), Dimension::auto_()};
+        item.aspect_ratio = std::nullopt;
+        item.padding = Rect<LengthPercentage>{};
+        item.border = Rect<LengthPercentage>{};
+        item.margin = Rect<LengthPercentageAuto>{};
+        item.align_self = AlignItems_START;
+        item.justify_self = AlignItems_START;
+        item.baseline = std::nullopt;
+        item.baseline_shim = 0.0f;
+        item.crosses_flexible_row = false;
+        item.crosses_flexible_column = false;
+        item.crosses_intrinsic_row = false;
+        item.crosses_intrinsic_column = false;
+        item.grid_area_size_cache = std::nullopt;
+        item.known_dimensions_cache = std::nullopt;
+        size_opt_set(item.min_content_contribution_cache, grid_axis, std::optional<float>(min_content));
+        item.minimum_contribution_cache = Size<std::optional<float>>{std::nullopt, std::nullopt};
+        size_opt_set(item.max_content_contribution_cache, grid_axis, std::optional<float>(max_content));
+        item.y_position = 0.0f;
+        item.height = 0.0f;
+
+        float minimum = resolve_minimum(tree, item, grid_axis, grid_axis_tracks, inner_node_size);
+        size_opt_set(item.minimum_contribution_cache, grid_axis, std::optional<float>(minimum));
+        return item;
+    }
+};
+
+/// Whether sizing the grid-axis tracks uses the items' max-content contributions.
+inline bool track_sizing_uses_max_content_contributions(const std::vector<GridTrack>& grid_axis_tracks,
+                                                        AvailableSpace axis_available_grid_space,
+                                                        std::optional<float> axis_inner_node_size) {
+    bool size_indefinite = !axis_inner_node_size.has_value();
+    bool max_content_constraint = axis_available_grid_space.type == AvailableSpace::MaxContent;
+    for (const GridTrack& track : grid_axis_tracks) {
+        if (track.min_track_sizing_function.is_max_content()
+            || track.max_track_sizing_function.is_max_content_alike()
+            || (max_content_constraint && track.min_track_sizing_function.is_auto())
+            || (size_indefinite && (track.uses_percentage() || track.is_flexible()))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Group the auto-placed items by span and measure their grid-axis contributions.
+template <typename Tree, typename MF>
+std::vector<ItemGroup> collect_item_groups(Tree& tree, MF& measure_fn, std::vector<GridItem>& items,
+                                           AbstractAxis grid_axis, Size<std::optional<float>> inner_node_size,
+                                           bool measure_max_content) {
+    std::vector<ItemGroup> groups;
+    Size<std::optional<float>> grid_area_size = inner_node_size;
+    size_opt_set(grid_area_size, grid_axis, std::nullopt);
+    for (GridItem& item : items) {
+        uint16_t span = item.span(grid_axis);
+        Size<float> margins = margins_axis_sums_with_baseline_shims(item, grid_area_size.width);
+        float margin = margins.get(grid_axis);
+        float min_content =
+            item_min_content_contribution_cached(tree, measure_fn, item, grid_axis, grid_area_size, grid_area_size);
+        float max_content = measure_max_content
+                                ? item_max_content_contribution_cached(tree, measure_fn, item, grid_axis, grid_area_size,
+                                                                       grid_area_size)
+                                      + margin
+                                : 0.0f;
+        Size<float> padding_border = item_padding_border_size(item, grid_area_size);
+        std::optional<float> explicit_minimum =
+            item_explicit_minimum_contribution(tree, measure_fn, item, grid_axis, grid_area_size, padding_border);
+        std::optional<ContentMinimum> content_minimum;
+        if (!explicit_minimum.has_value()) {
+            float content_min = min_content;
+            if (item.is_compressible_replaced) {
+                std::optional<float> size = maybe_resolve(item.size.get(grid_axis), std::optional<float>(0.0f));
+                std::optional<float> max_size =
+                    maybe_resolve(item.max_size.get(grid_axis), std::optional<float>(0.0f));
+                if (size.has_value()) content_min = std::min(content_min, *size);
+                if (max_size.has_value()) content_min = std::min(content_min, *max_size);
+            }
+            content_minimum = ContentMinimum{content_min + margin,
+                                             std::min(content_min, padding_border.get(grid_axis)) + margin};
+        }
+
+        size_t group_index = groups.size();
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].span == span) {
+                group_index = i;
+                break;
+            }
+        }
+        if (group_index == groups.size()) {
+            groups.push_back(ItemGroup{item.node, span, 0.0f, 0.0f, 0.0f, std::nullopt});
+        }
+        ItemGroup& group = groups[group_index];
+        group.min_content = std::max(group.min_content, min_content + margin);
+        group.max_content = std::max(group.max_content, max_content);
+        if (explicit_minimum.has_value()) {
+            group.explicit_minimum = std::max(group.explicit_minimum, *explicit_minimum + margin);
+        }
+        if (content_minimum.has_value()) {
+            if (group.content_minimum.has_value()) {
+                ContentMinimum largest = *group.content_minimum;
+                group.content_minimum = ContentMinimum{
+                    std::max(largest.outer_contribution, content_minimum->outer_contribution),
+                    std::max(largest.outer_floor, content_minimum->outer_floor)};
+            } else {
+                group.content_minimum = content_minimum;
+            }
+        }
+    }
+    return groups;
+}
+
+/// Create the resolver for the line names of the grid axis, along with the number of explicit tracks
+inline std::pair<NamedLineResolver, uint16_t> grid_axis_line_resolver(const Style& style, AbstractAxis grid_axis,
+                                                                      uint16_t auto_repetition_count,
+                                                                      uint16_t template_track_count) {
+    uint16_t col_auto_repetition_count = grid_axis == AbstractAxis::Inline ? auto_repetition_count : 0;
+    uint16_t row_auto_repetition_count = grid_axis == AbstractAxis::Block ? auto_repetition_count : 0;
+    NamedLineResolver name_resolver(style, col_auto_repetition_count, row_auto_repetition_count);
+    uint16_t explicit_track_count =
+        std::min<uint16_t>(grid_axis == AbstractAxis::Inline
+                               ? std::max<uint16_t>(template_track_count, name_resolver.area_column_count_())
+                               : std::max<uint16_t>(template_track_count, name_resolver.area_row_count_()),
+                           MAX_GRID_TRACKS);
+    if (grid_axis == AbstractAxis::Inline) name_resolver.set_explicit_column_count(explicit_track_count);
+    else name_resolver.set_explicit_row_count(explicit_track_count);
+    return {name_resolver, explicit_track_count};
+}
+
+/// Resolve the hypothetical size of each track of an auto-repeat that has intrinsically sized tracks.
+template <typename Tree, typename MF>
+std::vector<float> intrinsic_auto_repeat_track_sizes(Tree& tree, MF& measure_fn, NodeId node,
+                                                     const GridContainerConstants& constants,
+                                                     AbstractAxis grid_axis,
+                                                     uint16_t single_repetition_track_count) {
+    const Style& style = tree.style(node);
+    Size<std::optional<float>> inner_node_size = constants.inner_node_size;
+
+    const std::vector<GridTemplateComponent>& grid_template =
+        grid_axis == AbstractAxis::Inline ? style.grid_template_columns : style.grid_template_rows;
+    size_t tracks_before_repeat = 0;
+    size_t repeat_track_count = 0;
+    for (const auto& track_def : grid_template) {
+        if (track_def.kind == GridTemplateComponent::Single) {
+            tracks_before_repeat += 1;
+        } else if (track_def.repeat_val.count.kind == RepetitionCount::Count) {
+            tracks_before_repeat +=
+                static_cast<size_t>(track_def.repeat_val.count.count_val) * track_def.repeat_val.tracks.size();
+        } else {
+            repeat_track_count = track_def.repeat_val.tracks.size();
+            break;
+        }
+    }
+
+    auto grid_placement = [&](const Style& child_style) -> const Line<GridPlacement>& {
+        return grid_axis == AbstractAxis::Inline ? child_style.grid_column : child_style.grid_row;
+    };
+    auto span_of = [](const Line<OriginZeroGridPlacement>& placement) -> uint16_t {
+        if (placement_is_definite(placement)) {
+            Line<OriginZeroLine> lines = placement_resolve_definite_grid_lines(placement);
+            return static_cast<uint16_t>(std::max<int32_t>(0, lines.end.value - lines.start.value));
+        }
+        return placement_indefinite_span(placement);
+    };
+    auto into_oz_ignoring_named = [&](const Line<GridPlacement>& line) -> Line<OriginZeroGridPlacement> {
+        auto convert = [&](const GridPlacement& p) -> OriginZeroGridPlacement {
+            switch (p.kind) {
+                case GridPlacement::Auto: return OriginZeroGridPlacement::auto_();
+                case GridPlacement::SpanKind:
+                    return OriginZeroGridPlacement::span(static_cast<uint16_t>(
+                        std::max<int32_t>(1, std::min<int32_t>(MAX_GRID_TRACKS, p.span_val))));
+                case GridPlacement::LineKind: {
+                    if (p.line_val.value == 0) return OriginZeroGridPlacement::auto_();
+                    return OriginZeroGridPlacement::line(
+                        grid_line_to_origin_zero(p.line_val, single_repetition_track_count));
+                }
+                default: return OriginZeroGridPlacement::auto_();
+            }
+        };
+        return {convert(line.start), convert(line.end)};
+    };
+    auto is_in_flow = [](const Style& child_style) {
+        return child_style.display != Display::None
+               && !(child_style.position == Position::Absolute || child_style.position == Position::Fixed);
+    };
+
+    uint16_t largest_span = 0;
+    size_t child_count = tree.child_count(node);
+    for (size_t i = 0; i < child_count; ++i) {
+        NodeId child = tree.get_child_id(node, i);
+        const Style& child_style = tree.style(child);
+        if (!is_in_flow(child_style)) continue;
+        Line<OriginZeroGridPlacement> placement = into_oz_ignoring_named(grid_placement(child_style));
+        largest_span = std::max(largest_span, span_of(placement));
+    }
+    size_t repetition_count =
+        2 + (largest_span > 2 && repeat_track_count > 0 ? (largest_span - 2) / repeat_track_count : 0);
+    size_t track_count = std::min<size_t>(static_cast<size_t>(single_repetition_track_count)
+                                              + (repetition_count - 1) * repeat_track_count,
+                                          MAX_GRID_TRACKS);
+
+    auto resolver_and_count = grid_axis_line_resolver(style, grid_axis, static_cast<uint16_t>(repetition_count),
+                                                      static_cast<uint16_t>(track_count));
+    NamedLineResolver name_resolver = resolver_and_count.first;
+    TrackCounts grid_axis_counts = TrackCounts::from_raw(0, static_cast<uint16_t>(track_count), 0);
+    Line<OriginZeroLine> stacking_axis_lines{OriginZeroLine{0}, OriginZeroLine{1}};
+    std::vector<GridItem> items;
+    for (size_t index = 0; index < child_count; ++index) {
+        NodeId child_node = tree.get_child_id(node, index);
+        const Style& child_style = tree.style(child_node);
+        if (!is_in_flow(child_style)) continue;
+        Line<NonNamedGridPlacement> resolved =
+            grid_axis == AbstractAxis::Inline ? name_resolver.resolve_column_names(grid_placement(child_style))
+                                              : name_resolver.resolve_row_names(grid_placement(child_style));
+        Line<OriginZeroGridPlacement> placement =
+            into_origin_zero_placement(resolved, static_cast<uint16_t>(track_count));
+        uint16_t span = std::min<uint16_t>(span_of(placement), static_cast<uint16_t>(track_count));
+        GridItem item;
+        item.node = child_node;
+        item.source_order = static_cast<uint16_t>(index);
+        item.is_compressible_replaced = child_style.item_is_replaced;
+        item.is_replaced = child_style.item_is_replaced;
+        item.overflow = child_style.overflow;
+        item.box_sizing = child_style.box_sizing;
+        item.size = child_style.size;
+        item.min_size = child_style.min_size;
+        item.max_size = child_style.max_size;
+        item.aspect_ratio = child_style.aspect_ratio;
+        item.padding = child_style.padding;
+        item.border = child_style.border;
+        item.margin = child_style.margin;
+        item.align_self = child_style.align_self.value_or(constants.align_items);
+        item.justify_self = child_style.justify_self.value_or(constants.justify_items);
+        Line<OriginZeroLine> grid_axis_lines{OriginZeroLine{0}, OriginZeroLine{static_cast<int16_t>(span)}};
+        AlignSelf* stacking_self_alignment;
+        if (grid_axis == AbstractAxis::Inline) {
+            item.column = grid_axis_lines;
+            item.row = stacking_axis_lines;
+            stacking_self_alignment = &item.align_self;
+        } else {
+            item.row = grid_axis_lines;
+            item.column = stacking_axis_lines;
+            stacking_self_alignment = &item.justify_self;
+        }
+        if (stacking_self_alignment->keyword == AlignItemsKeyword::Stretch
+            || stacking_self_alignment->keyword == AlignItemsKeyword::Normal) {
+            *stacking_self_alignment = AlignItems_START;
+        }
+        items.push_back(item);
+    }
+
+    std::vector<GridTrack> grid_axis_tracks;
+    initialize_grid_tracks(grid_axis_tracks, grid_axis_counts, style,
+                           grid_axis == AbstractAxis::Inline ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical,
+                           static_cast<uint16_t>(repetition_count), [](size_t) { return true; });
+
+    bool measure_max_content = track_sizing_uses_max_content_contributions(
+        grid_axis_tracks, constants.available_grid_space.get(grid_axis), size_opt_get(inner_node_size, grid_axis));
+    std::vector<ItemGroup> groups =
+        collect_item_groups(tree, measure_fn, items, grid_axis, inner_node_size, measure_max_content);
+    items.clear();
+    for (const ItemGroup& group : groups) {
+        size_t span = group.span;
+        for (size_t start = 0; start + span <= track_count; ++start) {
+            Line<OriginZeroLine> grid_axis_lines{
+                grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(start)),
+                grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(start + span))};
+            Line<uint16_t> grid_axis_indexes{static_cast<uint16_t>(2 * start),
+                                             static_cast<uint16_t>(2 * (start + span))};
+            items.push_back(group.virtual_item(tree, grid_axis, grid_axis_tracks, grid_axis_lines, grid_axis_indexes,
+                                               stacking_axis_lines, inner_node_size));
+        }
+    }
+
+    std::vector<GridTrack> stacking_axis_tracks;
+    stacking_axis_tracks.push_back(GridTrack::gutter(LengthPercentage::length(0.0f)));
+    stacking_axis_tracks.push_back(GridTrack::new_track(CompactLength::auto_(), CompactLength::auto_()));
+    stacking_axis_tracks.push_back(GridTrack::gutter(LengthPercentage::length(0.0f)));
+    if (grid_axis == AbstractAxis::Inline) {
+        determine_if_item_crosses_flexible_or_intrinsic_tracks(items, grid_axis_tracks, stacking_axis_tracks);
+    } else {
+        determine_if_item_crosses_flexible_or_intrinsic_tracks(items, stacking_axis_tracks, grid_axis_tracks);
+    }
+    AlignContent grid_axis_alignment =
+        grid_axis == AbstractAxis::Inline ? constants.justify_content : constants.align_content;
+    AlignContent stacking_axis_alignment =
+        grid_axis == AbstractAxis::Inline ? constants.align_content : constants.justify_content;
+    // `|_, _, _| None` track size estimate
+    track_sizing_algorithm(tree, measure_fn, grid_axis, size_opt_get(constants.inner_min_size, grid_axis),
+                           size_opt_get(constants.inner_max_size, grid_axis), grid_axis_alignment,
+                           stacking_axis_alignment, constants.available_grid_space, inner_node_size,
+                           grid_axis_tracks, stacking_axis_tracks, items, 2, false);
+
+    // The size of a track of the repeat is the largest growth limit among its repetitions.
+    std::vector<float> result;
+    result.reserve(repeat_track_count);
+    for (size_t index = 0; index < repeat_track_count; ++index) {
+        float value = 1.0f;
+        for (size_t rep = 0; rep < repetition_count; ++rep) {
+            size_t track_index = tracks_before_repeat + rep * repeat_track_count + index;
+            if (track_index < track_count) {
+                value = std::max(value, grid_axis_tracks[2 * track_index + 1].fit_content_limited_growth_limit());
+            }
+        }
+        result.push_back(value);
+    }
+    return result;
+}
+
+/// Grid Lanes layout algorithm
+template <typename Tree, typename MF>
+LayoutOutput compute_grid_lanes_layout(Tree& tree, NodeId node, LayoutInput inputs, MF& measure_fn) {
+    Size<std::optional<float>> known_dimensions = inputs.known_dimensions;
+    RunMode run_mode = inputs.run_mode;
+    const Style& style = tree.style(node);
+    GridContainerConstants constants = compute_container_constants(style, inputs);
+
+    Direction direction = constants.direction;
+    Rect<float> padding = constants.padding;
+    Rect<float> border = constants.border;
+    Size<float> padding_border_size = constants.padding_border_size;
+    Size<std::optional<float>> min_size = constants.min_size;
+    Size<std::optional<float>> max_size = constants.max_size;
+    Size<std::optional<float>> preferred_size = constants.preferred_size;
+    Point<float> scrollbar_gutter = constants.scrollbar_gutter;
+    Rect<float> content_box_inset = constants.content_box_inset;
+    AlignContent align_content = constants.align_content;
+    AlignContent justify_content = constants.justify_content;
+    AlignItems align_items = constants.align_items;
+    AlignItems justify_items = constants.justify_items;
+    Size<AvailableSpace> available_grid_space = constants.available_grid_space;
+    Size<std::optional<float>> outer_node_size = constants.outer_node_size;
+    Size<std::optional<float>> inner_min_size = constants.inner_min_size;
+    Size<std::optional<float>> inner_max_size = constants.inner_max_size;
+    Size<std::optional<float>> inner_node_size = constants.inner_node_size;
+
+    // Determine the grid axis
+    AbstractAxis grid_axis;
+    switch (style.grid_lanes_direction) {
+        case GridLanesDirection::Row: grid_axis = AbstractAxis::Block; break;
+        case GridLanesDirection::Column: grid_axis = AbstractAxis::Inline; break;
+        case GridLanesDirection::Normal:
+        default: {
+            bool has_cols = !style.grid_template_columns.empty();
+            bool has_rows = !style.grid_template_rows.empty();
+            grid_axis = (!has_cols && has_rows) ? AbstractAxis::Block : AbstractAxis::Inline;
+            break;
+        }
+    }
+    AbstractAxis stacking_axis = other(grid_axis);
+    FitTolerance fit_tolerance = style.fit_tolerance;
+    bool dense = is_dense(style.grid_auto_flow);
+    LengthPercentage stacking_gap_style = stacking_axis == AbstractAxis::Inline ? style.gap.width : style.gap.height;
+    AlignContent grid_axis_alignment = grid_axis == AbstractAxis::Inline ? justify_content : align_content;
+    AlignContent stacking_axis_alignment = grid_axis == AbstractAxis::Inline ? align_content : justify_content;
+
+    if (run_mode == RunMode::ComputeSize) {
+        if (outer_node_size.width.has_value() && outer_node_size.height.has_value()) {
+            return LayoutOutput::from_outer_size(Size<float>{*outer_node_size.width, *outer_node_size.height});
+        }
+        if (inputs.axis == RequestedAxis::Horizontal && outer_node_size.width.has_value()) {
+            return LayoutOutput::from_outer_size(Size<float>{*outer_node_size.width, 0.0f});
+        }
+        if (inputs.axis == RequestedAxis::Vertical && outer_node_size.height.has_value()) {
+            return LayoutOutput::from_outer_size(Size<float>{0.0f, *outer_node_size.height});
+        }
+    }
+
+    // 1. Resolve the explicit grid in the grid axis
+    Size<std::optional<float>> auto_fit_container_size = size_opt_maybe_sub(
+        size_opt_maybe_max(size_opt_maybe_clamp(size_opt_or(size_opt_or(outer_node_size, max_size), min_size), min_size,
+                                                max_size),
+                          padding_border_size),
+        content_box_inset.sum_axes());
+
+    // Per-axis auto-repeat fit strategy: a definite preferred or maximum size in an axis means
+    // "max repetitions that do not overflow"; otherwise "min repetitions that do overflow".
+    Size<std::optional<float>> outer_or_max = size_opt_or(outer_node_size, max_size);
+    Size<AutoRepeatStrategy> auto_repeat_fit_strategy{
+        outer_or_max.width.has_value() ? AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow
+                                       : AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
+        outer_or_max.height.has_value() ? AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow
+                                        : AutoRepeatStrategy::MinRepetitionsThatDoOverflow};
+
+    uint16_t auto_repetition_count = 0;
+    uint16_t template_track_count = 0;
+    {
+        auto counts = compute_explicit_grid_size_in_axis(
+            style, size_opt_get(auto_fit_container_size, grid_axis), auto_repeat_fit_strategy.get(grid_axis),
+            grid_axis == AbstractAxis::Inline ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical);
+        auto_repetition_count = counts.first;
+        template_track_count = counts.second;
+    }
+    if (template_track_count == 0) {
+        const std::vector<float> empty_sizes;
+        auto counts = compute_explicit_grid_size_in_axis(
+            style, std::nullopt, auto_repeat_fit_strategy.get(grid_axis),
+            grid_axis == AbstractAxis::Inline ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical, &empty_sizes);
+        uint16_t is_intrinsic_auto_repeat = counts.first;
+        uint16_t single_repetition_track_count = counts.second;
+        if (is_intrinsic_auto_repeat == 1) {
+            std::vector<float> track_sizes;
+            if (size_opt_get(auto_fit_container_size, grid_axis).has_value()) {
+                track_sizes = intrinsic_auto_repeat_track_sizes(tree, measure_fn, node, constants, grid_axis,
+                                                                single_repetition_track_count);
+            }
+            auto recomputed = compute_explicit_grid_size_in_axis(
+                style, size_opt_get(auto_fit_container_size, grid_axis), auto_repeat_fit_strategy.get(grid_axis),
+                grid_axis == AbstractAxis::Inline ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical,
+                &track_sizes);
+            auto_repetition_count = recomputed.first;
+            template_track_count = recomputed.second;
+        }
+    }
+    auto resolver_and_count =
+        grid_axis_line_resolver(style, grid_axis, auto_repetition_count, template_track_count);
+    NamedLineResolver name_resolver = resolver_and_count.first;
+    uint16_t explicit_track_count = resolver_and_count.second;
+
+    // 2. Create the grid items
+    size_t child_count = tree.child_count(node);
+    std::vector<GridItem> items;
+    std::vector<ItemPlacement> placements;
+    std::vector<GridItem> definite_items;
+    std::vector<ItemPlacement> definite_placements;
+    for (size_t index = 0; index < child_count; ++index) {
+        NodeId child_node = tree.get_child_id(node, index);
+        const Style& child_style = tree.style(child_node);
+        bool out_of_flow = (child_style.position == Position::Absolute || child_style.position == Position::Fixed);
+        if (child_style.display == Display::None || out_of_flow) continue;
+        Line<NonNamedGridPlacement> resolved =
+            grid_axis == AbstractAxis::Inline ? name_resolver.resolve_column_names(child_style.grid_column)
+                                              : name_resolver.resolve_row_names(child_style.grid_row);
+        Line<OriginZeroGridPlacement> grid_axis_placement =
+            into_origin_zero_placement(resolved, explicit_track_count);
+        Line<OriginZeroGridPlacement> stacking_axis_placement{OriginZeroGridPlacement::auto_(),
+                                                              OriginZeroGridPlacement::auto_()};
+        ItemPlacement placement;
+        if (grid_axis == AbstractAxis::Inline) {
+            placement.horizontal = grid_axis_placement;
+            placement.vertical = stacking_axis_placement;
+        } else {
+            placement.horizontal = stacking_axis_placement;
+            placement.vertical = grid_axis_placement;
+        }
+        GridItem item;
+        item.node = child_node;
+        item.source_order = static_cast<uint16_t>(index);
+        item.is_compressible_replaced = child_style.item_is_replaced;
+        item.is_replaced = child_style.item_is_replaced;
+        item.overflow = child_style.overflow;
+        item.box_sizing = child_style.box_sizing;
+        item.size = child_style.size;
+        item.min_size = child_style.min_size;
+        item.max_size = child_style.max_size;
+        item.aspect_ratio = child_style.aspect_ratio;
+        item.padding = child_style.padding;
+        item.border = child_style.border;
+        item.margin = child_style.margin;
+        item.align_self = child_style.align_self.value_or(align_items);
+        item.justify_self = child_style.justify_self.value_or(justify_items);
+        AlignSelf* stacking_self_alignment =
+            stacking_axis == AbstractAxis::Inline ? &item.justify_self : &item.align_self;
+        if (stacking_self_alignment->keyword == AlignItemsKeyword::Stretch
+            || stacking_self_alignment->keyword == AlignItemsKeyword::Normal) {
+            *stacking_self_alignment = AlignItems_START;
+        }
+        if (placement_is_definite(grid_axis_placement)) {
+            definite_items.push_back(item);
+            definite_placements.push_back(placement);
+        } else {
+            items.push_back(item);
+            placements.push_back(placement);
+        }
+    }
+    size_t definite_count = definite_items.size();
+    items.insert(items.begin(), definite_items.begin(), definite_items.end());
+    placements.insert(placements.begin(), definite_placements.begin(), definite_placements.end());
+
+    // 3. Estimate grid-axis track counts
+    int16_t min_line = 0;
+    int16_t max_line = static_cast<int16_t>(explicit_track_count);
+    for (size_t i = 0; i < definite_count; ++i) {
+        Line<OriginZeroLine> lines = placement_resolve_definite_grid_lines(
+            grid_axis == AbstractAxis::Inline ? placements[i].horizontal : placements[i].vertical);
+        min_line = std::min<int16_t>(min_line, lines.start.value);
+        max_line = std::max<int16_t>(max_line, lines.end.value);
+    }
+    size_t max_auto_span = 0;
+    size_t auto_span_sum = 0;
+    for (size_t i = definite_count; i < placements.size(); ++i) {
+        uint16_t span = placement_indefinite_span(
+            grid_axis == AbstractAxis::Inline ? placements[i].horizontal : placements[i].vertical);
+        size_t s = std::min<size_t>(std::max<uint16_t>(span, 1), MAX_GRID_TRACKS);
+        max_auto_span = std::max(max_auto_span, s);
+        auto_span_sum += s;
+    }
+    if (max_auto_span > 0) {
+        int16_t required_end = static_cast<int16_t>(min_line + static_cast<int16_t>(max_auto_span));
+        max_line = std::max(max_line, required_end);
+    }
+    TrackCounts grid_axis_counts = TrackCounts::from_raw(
+        static_cast<uint16_t>(-min_line), explicit_track_count,
+        static_cast<uint16_t>(max_line - static_cast<int16_t>(explicit_track_count)));
+    TrackCounts stacking_axis_counts = TrackCounts::from_raw(0, 1, 0);
+    size_t track_count = static_cast<size_t>(grid_axis_counts.negative_implicit + grid_axis_counts.explicit_
+                                             + grid_axis_counts.positive_implicit);
+    TrackCounts col_counts = grid_axis == AbstractAxis::Inline ? grid_axis_counts : stacking_axis_counts;
+    TrackCounts row_counts = grid_axis == AbstractAxis::Inline ? stacking_axis_counts : grid_axis_counts;
+
+    // 4. Initialize tracks
+    std::vector<bool> occupied_tracks;
+    if (auto_repetition_count > 0 && track_count > 0) {
+        occupied_tracks.assign(track_count, false);
+        for (size_t slot = 0; slot < std::min<size_t>(auto_span_sum, track_count); ++slot) occupied_tracks[slot] = true;
+        for (size_t i = 0; i < definite_count; ++i) {
+            Line<OriginZeroLine> lines = placement_resolve_definite_grid_lines(
+                grid_axis == AbstractAxis::Inline ? placements[i].horizontal : placements[i].vertical);
+            size_t start = static_cast<size_t>(std::max<int32_t>(0, lines.start.value - min_line));
+            size_t end = static_cast<size_t>(std::max<int32_t>(0, lines.end.value - min_line));
+            for (size_t slot = start; slot < end && slot < track_count; ++slot) occupied_tracks[slot] = true;
+        }
+    }
+    std::vector<GridTrack> grid_axis_tracks;
+    initialize_grid_tracks(grid_axis_tracks, grid_axis_counts, style,
+                           grid_axis == AbstractAxis::Inline ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical,
+                           auto_repetition_count, [&](size_t track_index) {
+                               return track_index < occupied_tracks.size() ? occupied_tracks[track_index] : true;
+                           });
+    std::vector<GridTrack> stacking_axis_tracks;
+    stacking_axis_tracks.push_back(GridTrack::gutter(LengthPercentage::length(0.0f)));
+    stacking_axis_tracks.push_back(GridTrack::new_track(CompactLength::auto_(), CompactLength::auto_()));
+    stacking_axis_tracks.push_back(GridTrack::gutter(LengthPercentage::length(0.0f)));
+
+    // Definite items get their resolved grid-axis lines; auto items get a provisional placement
+    for (size_t i = 0; i < items.size(); ++i) {
+        Line<OriginZeroGridPlacement> grid_axis_placement =
+            grid_axis == AbstractAxis::Inline ? placements[i].horizontal : placements[i].vertical;
+        Line<OriginZeroLine> grid_axis_lines;
+        if (placement_is_definite(grid_axis_placement)) {
+            grid_axis_lines = placement_resolve_definite_grid_lines(grid_axis_placement);
+        } else {
+            size_t span = static_cast<size_t>(std::max<uint16_t>(1, placement_indefinite_span(grid_axis_placement)));
+            span = std::min<size_t>(span, std::max<size_t>(track_count, 1));
+            grid_axis_lines = Line<OriginZeroLine>{grid_axis_counts.track_to_prev_oz_line(0),
+                                                   grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(span))};
+        }
+        Line<OriginZeroLine> stacking_axis_lines{stacking_axis_counts.track_to_prev_oz_line(0),
+                                                 stacking_axis_counts.track_to_prev_oz_line(1)};
+        if (grid_axis == AbstractAxis::Inline) {
+            items[i].column = grid_axis_lines;
+            items[i].row = stacking_axis_lines;
+        } else {
+            items[i].row = grid_axis_lines;
+            items[i].column = stacking_axis_lines;
+        }
+    }
+    placements.clear();
+    placements.shrink_to_fit();
+
+    // Baseline alignment
+    std::vector<std::optional<float>> margin_box_baselines;
+    bool has_baseline_item = false;
+    if (grid_axis == AbstractAxis::Block) {
+        for (const GridItem& item : items) {
+            if (item.align_self.keyword == AlignItemsKeyword::Baseline) {
+                has_baseline_item = true;
+                break;
+            }
+        }
+    }
+    if (has_baseline_item) {
+        resolve_item_track_indexes(items, col_counts, row_counts);
+        determine_if_item_crosses_flexible_or_intrinsic_tracks(items, stacking_axis_tracks, grid_axis_tracks);
+        margin_box_baselines = measure_margin_box_baselines(tree, measure_fn, items, inner_node_size);
+        shim_baseline_aligned_items(items, margin_box_baselines, track_count,
+                                    [definite_count](const GridItem& item, size_t index) -> std::optional<size_t> {
+                                        if (index < definite_count) return static_cast<size_t>(item.row_indexes.start / 2);
+                                        return std::nullopt;
+                                    });
+    }
+
+    // Auto-placed items are assumed to be placed at every possible start line for track sizing
+    Line<OriginZeroLine> stacking_axis_lines{stacking_axis_counts.track_to_prev_oz_line(0),
+                                             stacking_axis_counts.track_to_prev_oz_line(1)};
+    size_t auto_placed_count = items.size() - definite_count;
+    std::vector<ItemGroup> virtual_groups;
+    std::vector<size_t> virtual_group_indexes;
+    bool grid_axis_size_indefinite = !size_opt_get(inner_node_size, grid_axis).has_value();
+    bool needs_virtual_items = false;
+    if (track_count > 0) {
+        for (const GridTrack& track : grid_axis_tracks) {
+            if (track.has_intrinsic_sizing_function()
+                || (grid_axis_size_indefinite && (track.uses_percentage() || track.is_flexible()))) {
+                needs_virtual_items = true;
+                break;
+            }
+        }
+    }
+    if (needs_virtual_items) {
+        bool measure_max_content = track_sizing_uses_max_content_contributions(
+            grid_axis_tracks, available_grid_space.get(grid_axis), size_opt_get(inner_node_size, grid_axis));
+        std::vector<GridItem> auto_items(items.begin() + static_cast<ptrdiff_t>(definite_count), items.end());
+        virtual_groups =
+            collect_item_groups(tree, measure_fn, auto_items, grid_axis, inner_node_size, measure_max_content);
+        std::vector<GridItem> virtual_items;
+        for (size_t group_index = 0; group_index < virtual_groups.size(); ++group_index) {
+            const ItemGroup& group = virtual_groups[group_index];
+            size_t span = std::min<size_t>(std::max<uint16_t>(group.span, 1), track_count);
+            for (size_t start = 0; start + span <= track_count; ++start) {
+                bool any_collapsed = false;
+                for (size_t track = start; track < start + span; ++track) {
+                    if (grid_axis_tracks[2 * track + 1].is_collapsed) {
+                        any_collapsed = true;
+                        break;
+                    }
+                }
+                if (any_collapsed) continue;
+                Line<OriginZeroLine> grid_axis_lines{
+                    grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(start)),
+                    grid_axis_counts.track_to_prev_oz_line(static_cast<uint16_t>(start + span))};
+                Line<uint16_t> grid_axis_indexes{static_cast<uint16_t>(2 * start),
+                                                 static_cast<uint16_t>(2 * (start + span))};
+                virtual_items.push_back(group.virtual_item(tree, grid_axis, grid_axis_tracks, grid_axis_lines,
+                                                           grid_axis_indexes, stacking_axis_lines, inner_node_size));
+                virtual_group_indexes.push_back(group_index);
+            }
+        }
+        size_t virtual_count = virtual_items.size();
+        items.insert(items.end(), virtual_items.begin(), virtual_items.end());
+        if (auto_placed_count >= virtual_count) {
+            swap_leading_and_trailing_items(items, definite_count, virtual_count);
+        } else {
+            std::rotate(items.begin() + static_cast<ptrdiff_t>(definite_count),
+                        items.begin() + static_cast<ptrdiff_t>(definite_count + auto_placed_count),
+                        items.end());
+        }
+    }
+    size_t virtual_count = virtual_group_indexes.size();
+    size_t sizing_count = definite_count + virtual_count;
+
+    resolve_item_track_indexes(items, col_counts, row_counts);
+    if (grid_axis == AbstractAxis::Inline) {
+        determine_if_item_crosses_flexible_or_intrinsic_tracks(items, grid_axis_tracks, stacking_axis_tracks);
+    } else {
+        determine_if_item_crosses_flexible_or_intrinsic_tracks(items, stacking_axis_tracks, grid_axis_tracks);
+    }
+
+    // 5. Size the grid-axis tracks from the definitely placed items and the virtual items
+    std::optional<float> stacking_axis_inner_size = size_opt_get(inner_node_size, stacking_axis);
+    if (stacking_axis_inner_size.has_value()) {
+        stacking_axis_tracks[1].base_size = *stacking_axis_inner_size;
+    }
+    // `|track, _, _| Some(track.base_size)` when the stacking size is definite; otherwise the
+    // definite value of the track's max sizing function (mode 1 vs mode 0 in IntrinsicSizeMeasurer).
+    int stacking_estimate_mode = stacking_axis_inner_size.has_value() ? 1 : 0;
+    {
+        std::vector<GridItem> sizing_items(items.begin(), items.begin() + static_cast<ptrdiff_t>(sizing_count));
+        track_sizing_algorithm(tree, measure_fn, grid_axis, size_opt_get(inner_min_size, grid_axis),
+                               size_opt_get(inner_max_size, grid_axis), grid_axis_alignment, stacking_axis_alignment,
+                               available_grid_space, inner_node_size, grid_axis_tracks, stacking_axis_tracks,
+                               sizing_items, stacking_estimate_mode, false);
+    }
+    float track_size_sum = 0.0f;
+    for (const GridTrack& track : grid_axis_tracks) track_size_sum += track.base_size;
+
+    // The container's grid-axis size is now final
+    Size<std::optional<float>> resolved_style_size = size_opt_or(known_dimensions, preferred_size);
+    AbsoluteAxis grid_abs_axis = grid_axis == AbstractAxis::Inline ? AbsoluteAxis::Horizontal : AbsoluteAxis::Vertical;
+    auto grid_axis_inset_sum = [&](AbsoluteAxis axis) -> float {
+        return axis == AbsoluteAxis::Horizontal ? content_box_inset.horizontal_axis_sum()
+                                                 : content_box_inset.vertical_axis_sum();
+    };
+    float grid_axis_border_box =
+        std::max(maybe_clamp_f32(size_opt_get(resolved_style_size, grid_axis)
+                                     .value_or(track_size_sum + grid_axis_inset_sum(grid_abs_axis)),
+                                 size_opt_get(min_size, grid_axis), size_opt_get(max_size, grid_axis)),
+                 padding_border_size.get(grid_axis));
+    float grid_axis_content_box = std::max(0.0f, grid_axis_border_box - grid_axis_inset_sum(grid_abs_axis));
+    size_opt_set(inner_node_size, grid_axis, grid_axis_content_box);
+
+    bool grid_axis_size_was_indefinite = !size_opt_get(outer_node_size, grid_axis).has_value();
+    bool has_percentage_track = false;
+    float flex_factor_sum = 0.0f;
+    for (const GridTrack& track : grid_axis_tracks) {
+        if (track.uses_percentage()) has_percentage_track = true;
+        if (track.is_flexible()) flex_factor_sum += track.flex_factor();
+    }
+    bool flexible_tracks_underfill = flex_factor_sum > 0.0f && flex_factor_sum < 1.0f;
+    if (grid_axis_size_was_indefinite && (has_percentage_track || flexible_tracks_underfill)) {
+        for (size_t i = 0; i < definite_count; ++i) {
+            items[i].grid_area_size_cache = std::nullopt;
+            size_opt_set(items[i].min_content_contribution_cache, grid_axis, std::nullopt);
+            size_opt_set(items[i].max_content_contribution_cache, grid_axis, std::nullopt);
+            size_opt_set(items[i].minimum_contribution_cache, grid_axis, std::nullopt);
+        }
+        for (size_t i = definite_count; i < sizing_count; ++i) {
+            size_t group_index = virtual_group_indexes[i - definite_count];
+            items[i].grid_area_size_cache = std::nullopt;
+            float minimum = virtual_groups[group_index].resolve_minimum(tree, items[i], grid_axis, grid_axis_tracks,
+                                                                         inner_node_size);
+            size_opt_set(items[i].minimum_contribution_cache, grid_axis, minimum);
+        }
+        std::vector<GridItem> sizing_items(items.begin(), items.begin() + static_cast<ptrdiff_t>(sizing_count));
+        track_sizing_algorithm(tree, measure_fn, grid_axis, size_opt_get(inner_min_size, grid_axis),
+                               size_opt_get(inner_max_size, grid_axis), grid_axis_alignment, stacking_axis_alignment,
+                               available_grid_space, inner_node_size, grid_axis_tracks, stacking_axis_tracks,
+                               sizing_items, stacking_estimate_mode, false);
+    }
+    // Only the order of the auto-placed items needs restoring: the virtual items are discarded
+    swap_leading_and_trailing_items(items, definite_count, std::min(auto_placed_count, virtual_count));
+    items.resize(definite_count + auto_placed_count);
+    virtual_groups.clear();
+    virtual_group_indexes.clear();
+
+    bool only_grid_axis_requested = (inputs.axis == RequestedAxis::Horizontal && grid_axis == AbstractAxis::Inline)
+                                    || (inputs.axis == RequestedAxis::Vertical && grid_axis == AbstractAxis::Block);
+    if (run_mode == RunMode::ComputeSize && only_grid_axis_requested) {
+        Size<float> size{0.0f, 0.0f};
+        if (grid_axis == AbstractAxis::Inline) size.width = grid_axis_border_box;
+        else size.height = grid_axis_border_box;
+        return LayoutOutput::from_outer_size(size);
+    }
+
+    // Content distribution widens the gutters, and so the grid areas of spanning items, so the tracks
+    // are aligned before the items are measured against their grid areas.
+    float inline_size_without_scrollbar = std::max(grid_axis_border_box - padding_border_size.width, 0.0f);
+    float inline_scrollbar_gutter_for_alignment = std::min(scrollbar_gutter.x, inline_size_without_scrollbar);
+    if (grid_axis == AbstractAxis::Inline) {
+        align_tracks(grid_axis_content_box,
+                     Line<float>{padding.left + (direction == Direction::Rtl ? inline_scrollbar_gutter_for_alignment : 0.0f),
+                                 padding.right + (direction == Direction::Rtl ? 0.0f : inline_scrollbar_gutter_for_alignment)},
+                     Line<float>{border.left, border.right}, grid_axis_tracks, grid_axis_alignment,
+                     direction == Direction::Rtl);
+    } else {
+        align_tracks(grid_axis_content_box, Line<float>{padding.top, padding.bottom},
+                     Line<float>{border.top, border.bottom}, grid_axis_tracks, grid_axis_alignment, false);
+    }
+
+    // 6. Place items along the stacking axis
+    float tie_threshold = resolve_or_zero(fit_tolerance.inner, grid_axis_content_box);
+    bool grid_axis_reversed = grid_axis == AbstractAxis::Inline && direction == Direction::Rtl;
+    std::vector<TrackState> track_states;
+    std::vector<std::pair<size_t, float>> dense_openings;
+    std::vector<std::pair<size_t, float>> span_positions;
+    std::vector<size_t> span_window;
+    std::vector<LanePlacement> lane_placements;
+    std::vector<size_t> document_order(items.size());
+    for (size_t i = 0; i < items.size(); ++i) document_order[i] = i;
+    std::stable_sort(document_order.begin(), document_order.end(),
+                     [&](size_t a, size_t b) { return items[a].source_order < items[b].source_order; });
+    bool stacking_axis_size_was_indefinite = !size_opt_get(inner_node_size, stacking_axis).has_value();
+    std::optional<std::pair<Size<float>, float>> resolved_container_size;
+    float stacking_range_end = 0.0f;
+    Size<float> container_border_box{0.0f, 0.0f};
+    float stacking_axis_content_box = 0.0f;
+    for (;;) {
+        float stacking_gap = resolve_or_zero(stacking_gap_style, size_opt_get(inner_node_size, stacking_axis));
+        track_states.assign(track_count, TrackState{});
+        dense_openings.clear();
+        lane_placements.assign(items.size(), LanePlacement{});
+        size_t cursor = 0;
+        stacking_range_end = 0.0f;
+        for (size_t index : document_order) {
+            GridItem& item = items[index];
+            bool is_definite = index < definite_count;
+            Line<uint16_t> indexes = item.placement_indexes(grid_axis);
+            size_t span = static_cast<size_t>((indexes.end - indexes.start) / 2);
+            size_t start_track;
+            if (is_definite) {
+                start_track = static_cast<size_t>(indexes.start / 2);
+            } else {
+                uncollapsed_span_positions(track_states, grid_axis_tracks, span, span_positions, span_window);
+                float lowest = std::numeric_limits<float>::infinity();
+                for (auto& entry : span_positions) lowest = std::min(lowest, entry.second);
+                std::vector<size_t> candidates;
+                for (auto& entry : span_positions) {
+                    if (entry.second <= lowest + tie_threshold) candidates.push_back(entry.first);
+                }
+                size_t first_candidate = candidates.empty() ? 0 : candidates[0];
+                size_t start = first_candidate;
+                if (first_candidate < cursor) {
+                    start = first_candidate;
+                    for (size_t candidate : candidates) {
+                        if (candidate >= cursor) {
+                            start = candidate;
+                            break;
+                        }
+                    }
+                }
+                set_item_grid_axis_lines(item, grid_axis, grid_axis_counts, start, span);
+                start_track = start;
+            }
+            float position = max_running_position(track_states, start_track, span);
+
+            Size<std::optional<float>> grid_area_size = inner_node_size;
+            Line<float> grid_area_rect = grid_axis_area(grid_axis_tracks, start_track, span, grid_axis_reversed);
+            size_opt_set(grid_area_size, grid_axis, grid_area_rect.end - grid_area_rect.start);
+            Size<float> margins = margins_axis_sums_with_baseline_shims(item, grid_area_size.width);
+            float margin_box_size =
+                item_max_content_contribution(tree, measure_fn, item, stacking_axis, grid_area_size, grid_area_size)
+                + margins.get(stacking_axis);
+            float outer_size = std::max(0.0f, margin_box_size);
+            float extent = std::max(0.0f, margin_box_size + stacking_gap);
+
+            std::optional<std::pair<size_t, float>> backfill;
+            if (dense) {
+                backfill = find_dense_placement(track_states, grid_axis_tracks, start_track, span, is_definite, extent,
+                                                position, tie_threshold, dense_openings);
+            }
+            float alignment_space = std::numeric_limits<float>::infinity();
+            if (backfill.has_value()) {
+                size_t dense_start = backfill->first;
+                float dense_position = backfill->second;
+                if (dense_start != start_track) {
+                    set_item_grid_axis_lines(item, grid_axis, grid_axis_counts, dense_start, span);
+                }
+                for (size_t t = dense_start; t < dense_start + span; ++t) {
+                    OccupyOutcome outcome = track_states[t].occupy(dense_position, extent, index);
+                    if (outcome.kind == OccupyOutcome::Kind::Skipped) {
+                        close_alignment_space(lane_placements, outcome.item_above, dense_position, stacking_gap);
+                        float space = outcome.below_end.has_value()
+                                          ? *outcome.below_end - stacking_gap - (dense_position + outer_size)
+                                          : 0.0f;
+                        alignment_space = std::min(alignment_space, space);
+                    } else {
+                        close_alignment_space(lane_placements, outcome.item_above, dense_position, stacking_gap);
+                    }
+                }
+                start_track = dense_start;
+                position = dense_position;
+            } else {
+                if (!is_definite) cursor = start_track + span;
+                float new_position = position + extent;
+                for (size_t t = start_track; t < start_track + span; ++t) {
+                    std::optional<size_t> previous = track_states[t].place(position, new_position, index, dense);
+                    close_alignment_space(lane_placements, previous, position, stacking_gap);
+                }
+            }
+            stacking_range_end = std::max(stacking_range_end, position + outer_size);
+            lane_placements[index] = LanePlacement{start_track, span, position, outer_size, alignment_space};
+        }
+
+        if (resolved_container_size.has_value()) {
+            container_border_box = resolved_container_size->first;
+            stacking_axis_content_box = resolved_container_size->second;
+            break;
+        }
+
+        // 7. Resolve the container's stacking-axis size
+        float stacking_axis_border_box =
+            std::max(maybe_clamp_f32(size_opt_get(resolved_style_size, stacking_axis)
+                                         .value_or(stacking_range_end
+                                                   + (stacking_axis == AbstractAxis::Inline
+                                                          ? content_box_inset.horizontal_axis_sum()
+                                                          : content_box_inset.vertical_axis_sum())),
+                                     size_opt_get(min_size, stacking_axis), size_opt_get(max_size, stacking_axis)),
+                     padding_border_size.get(stacking_axis));
+        container_border_box = Size<float>{0.0f, 0.0f};
+        if (grid_axis == AbstractAxis::Inline) container_border_box.width = grid_axis_border_box;
+        else container_border_box.height = grid_axis_border_box;
+        if (stacking_axis == AbstractAxis::Inline) container_border_box.width = stacking_axis_border_box;
+        else container_border_box.height = stacking_axis_border_box;
+        if (run_mode == RunMode::ComputeSize) {
+            return LayoutOutput::from_outer_size(container_border_box);
+        }
+        stacking_axis_content_box =
+            std::max(0.0f, stacking_axis_border_box
+                               - (stacking_axis == AbstractAxis::Inline ? content_box_inset.horizontal_axis_sum()
+                                                                        : content_box_inset.vertical_axis_sum()));
+
+        bool needs_second_pass = stacking_axis_size_was_indefinite && stacking_axis == AbstractAxis::Inline
+                                 && (stacking_gap_style.uses_percentage()
+                                     || [&]() {
+                                            for (const GridItem& item : items)
+                                                if (inline_size_uses_percentage(item)) return true;
+                                            return false;
+                                        }());
+        if (!needs_second_pass) break;
+        resolved_container_size = std::make_pair(container_border_box, stacking_axis_content_box);
+        size_opt_set(inner_node_size, stacking_axis, stacking_axis_content_box);
+    }
+    size_opt_set(inner_node_size, stacking_axis, stacking_axis_content_box);
+    // The last item in each track may align into the space up to the content box end
+    for (const TrackState& track : track_states) {
+        if (!track.last_item.has_value()) continue;
+        LanePlacement& lane = lane_placements[*track.last_item];
+        lane.alignment_space = std::min(lane.alignment_space,
+                                        stacking_axis_content_box - (lane.position + lane.outer_size));
+    }
+    // Now that every item has a track, its baseline is shared with the items of that track only
+    if (!margin_box_baselines.empty()) {
+        shim_baseline_aligned_items(items, margin_box_baselines, track_count,
+                                    [&](const GridItem&, size_t index) -> std::optional<size_t> {
+                                        return lane_placements[index].start_track;
+                                    });
+    }
+    // Content distribution moves the stacking range as a whole
+    float stacking_free_space = stacking_axis_content_box - stacking_range_end;
+    if (stacking_axis_alignment.safety == AlignmentSafety::Safe) {
+        stacking_free_space = std::max(0.0f, stacking_free_space);
+    }
+    float stacking_content_offset = 0.0f;
+    switch (stacking_axis_alignment.keyword) {
+        case AlignContentKeyword::Center:
+        case AlignContentKeyword::SpaceAround:
+        case AlignContentKeyword::SpaceEvenly: stacking_content_offset = stacking_free_space / 2.0f; break;
+        case AlignContentKeyword::End:
+        case AlignContentKeyword::FlexEnd: stacking_content_offset = stacking_free_space; break;
+        default: stacking_content_offset = 0.0f; break;
+    }
+
+    // 8. Position the items
+    bool stacking_reversed = stacking_axis == AbstractAxis::Inline && direction == Direction::Rtl;
+    float stacking_origin;
+    if (stacking_axis == AbstractAxis::Block) {
+        stacking_origin = border.top + padding.top + stacking_content_offset;
+    } else if (stacking_reversed) {
+        stacking_origin = container_border_box.width - border.right - padding.right - stacking_content_offset;
+    } else {
+        stacking_origin = border.left + padding.left + stacking_content_offset;
+    }
+
+    Rect<float> padding_box_inset = border
+                                    + Rect<float>{direction == Direction::Rtl ? scrollbar_gutter.x : 0.0f,
+                                                  direction == Direction::Rtl ? 0.0f : scrollbar_gutter.x, 0.0f,
+                                                  scrollbar_gutter.y};
+
+    OofCandidates oof_candidates;
+    Size<bool> normal_as_start{stacking_axis == AbstractAxis::Inline, stacking_axis == AbstractAxis::Block};
+    std::optional<float> stacking_containing_block_size =
+        (stacking_axis == AbstractAxis::Block && stacking_axis_size_was_indefinite)
+            ? std::nullopt
+            : std::optional<float>(stacking_axis_content_box);
+    for (size_t order = 0; order < document_order.size(); ++order) {
+        size_t index = document_order[order];
+        GridItem& item = items[index];
+        const LanePlacement& lane = lane_placements[index];
+        Line<float> grid_axis_rect = grid_axis_area(grid_axis_tracks, lane.start_track, lane.span, grid_axis_reversed);
+        float stacking_extent = lane.outer_size + std::max(0.0f, lane.alignment_space);
+        Line<float> stacking_axis_area =
+            stacking_reversed
+                ? Line<float>{stacking_origin - lane.position - stacking_extent, stacking_origin - lane.position}
+                : Line<float>{stacking_origin + lane.position, stacking_origin + lane.position + stacking_extent};
+        Size<std::optional<float>> containing_block_size{std::nullopt, std::nullopt};
+        size_opt_set(containing_block_size, grid_axis, grid_axis_rect.end - grid_axis_rect.start);
+        size_opt_set(containing_block_size, stacking_axis, stacking_containing_block_size);
+        Rect<float> grid_area =
+            grid_axis == AbstractAxis::Inline
+                ? Rect<float>{grid_axis_rect.start, grid_axis_rect.end, stacking_axis_area.start,
+                              stacking_axis_area.end}
+                : Rect<float>{stacking_axis_area.start, stacking_axis_area.end, grid_axis_rect.start,
+                              grid_axis_rect.end};
+        ItemAlignmentResult result = align_and_position_item(
+            tree, measure_fn, item.node, static_cast<uint32_t>(order), grid_area, containing_block_size,
+            justify_items, align_items, normal_as_start, item.baseline_shim, direction);
+        item.y_position = result.y_position;
+        item.height = result.height;
+        item.baseline = result.baseline;
+    }
+
+    // 9. Build detailed grid lanes info and collect hidden and absolutely positioned children
+    DetailedGridTracksInfo tracks;
+    if (grid_axis == AbstractAxis::Inline) {
+        GridLineNames detailed_column_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Horizontal);
+        tracks = DetailedGridTracksInfo::from_grid_tracks_and_track_count(grid_axis_counts, grid_axis_tracks,
+                                                                          std::move(detailed_column_line_names));
+    } else {
+        GridLineNames detailed_row_line_names = name_resolver.detailed_line_names(AbsoluteAxis::Vertical);
+        tracks = DetailedGridTracksInfo::from_grid_tracks_and_track_count(grid_axis_counts, grid_axis_tracks,
+                                                                          std::move(detailed_row_line_names));
+    }
+    DetailedGridLanesInfo detailed_grid_lanes_info;
+    detailed_grid_lanes_info.grid_axis = grid_abs_axis;
+    detailed_grid_lanes_info.tracks = tracks;
+    detailed_grid_lanes_info.resolver = name_resolver;
+    for (size_t index : document_order) {
+        detailed_grid_lanes_info.items.push_back(DetailedGridLanesItemInfo::from_grid_item(items[index], grid_axis));
+    }
+    Rect<float> padding_box{padding_box_inset.left, container_border_box.width - padding_box_inset.right,
+                            padding_box_inset.top, container_border_box.height - padding_box_inset.bottom};
+
+    bool claims_absolute = style.position != Position::Static;
+    uint32_t order = static_cast<uint32_t>(items.size());
+    size_t in_flow_source_index = 0;
+    for (size_t index = 0; index < child_count; ++index) {
+        if (in_flow_source_index < document_order.size()
+            && items[document_order[in_flow_source_index]].source_order == index) {
+            in_flow_source_index++;
+            continue;
+        }
+        NodeId child = tree.get_child_id(node, index);
+        const Style& child_style = tree.style(child);
+        if (child_style.display == Display::None) {
+            tree.set_unrounded_layout(child, Layout::with_order(order));
+            LayoutInput hidden_input = LayoutInput::hidden_input();
+            tree.compute_node_layout(child, hidden_input, measure_fn);
+            order += 1;
+            continue;
+        }
+        bool child_out_of_flow =
+            (child_style.position == Position::Absolute || child_style.position == Position::Fixed);
+        if (child_out_of_flow) {
+            Position position = child_style.position;
+            Direction item_direction = child_style.direction;
+            AlignSelf justify_self = resolve_self_relative_alignment(
+                child_style.justify_self.value_or(justify_items), item_direction, direction, true);
+            AlignSelf align_self = resolve_self_relative_alignment(
+                child_style.align_self.value_or(align_items), item_direction, direction, false);
+            Rect<float> area;
+            if (claims_absolute) {
+                area = detailed_grid_lanes_info.resolve_absolute_grid_area(child_style.grid_row,
+                                                                            child_style.grid_column, direction,
+                                                                            padding_box);
+            } else {
+                area = Rect<float>{
+                    border.left + padding.left + (direction == Direction::Rtl ? scrollbar_gutter.x : 0.0f),
+                    container_border_box.width - border.right - padding.right
+                        - (direction == Direction::Rtl ? 0.0f : scrollbar_gutter.x),
+                    border.top + padding.top,
+                    container_border_box.height - border.bottom - padding.bottom - scrollbar_gutter.y};
+            }
+            OofCandidate candidate;
+            candidate.node = child;
+            candidate.order = order;
+            candidate.position = position;
+            candidate.static_position = Point<AxisStaticPosition>{
+                AxisStaticPosition::from_alignment(justify_self, Line<float>{area.left, area.right},
+                                                   direction == Direction::Rtl),
+                AxisStaticPosition::from_alignment(align_self, Line<float>{area.top, area.bottom}, false)};
+            oof_candidates.push(candidate);
+            order += 1;
+        }
+    }
+
+    // Store the detailed grid lanes info before the out-of-flow positioning pass
+    if constexpr (has_set_detailed_grid_lanes_info<Tree>::value) {
+        tree.set_detailed_grid_lanes_info(node, detailed_grid_lanes_info);
+    }
+
+    Size<float> absolute_position_area = container_border_box - padding_box_inset.sum_axes();
+    Point<float> absolute_position_offset{padding_box_inset.left, padding_box_inset.top};
+
+    // Container baseline
+    std::optional<float> container_baseline;
+    if (style.contain.layout || items.empty()) {
+        container_baseline = std::nullopt;
+    } else if (grid_axis == AbstractAxis::Block) {
+        uint16_t first_row = items[0].row_indexes.start;
+        for (const GridItem& item : items) first_row = std::min(first_row, item.row_indexes.start);
+        size_t first_item_index = items.size();
+        for (size_t index : document_order) {
+            if (items[index].row_indexes.start == first_row) {
+                first_item_index = index;
+                break;
+            }
+        }
+        if (first_item_index < items.size()) {
+            size_t chosen = first_item_index;
+            if (!items[first_item_index].participates_in_baseline_alignment()) {
+                for (size_t index : document_order) {
+                    if (items[index].row_indexes.start != first_row) continue;
+                    if (items[index].participates_in_baseline_alignment()) {
+                        chosen = index;
+                        break;
+                    }
+                }
+            }
+            container_baseline = items[chosen].y_position + items[chosen].baseline.value_or(items[chosen].height);
+        }
+    } else {
+        std::vector<std::optional<size_t>> first_items(track_count, std::nullopt);
+        for (size_t index : document_order) {
+            const LanePlacement& lane = lane_placements[index];
+            for (size_t t = lane.start_track; t < lane.start_track + lane.span; ++t) {
+                if (!first_items[t].has_value() || lane.position < lane_placements[*first_items[t]].position) {
+                    first_items[t] = index;
+                }
+            }
+        }
+        float baseline = std::numeric_limits<float>::infinity();
+        float synthesized_baseline = std::numeric_limits<float>::infinity();
+        for (const auto& first_item : first_items) {
+            if (!first_item.has_value()) continue;
+            const GridItem& item = items[*first_item];
+            if (item.baseline.has_value()) {
+                baseline = std::min(baseline, item.y_position + *item.baseline);
+            } else {
+                synthesized_baseline = std::min(synthesized_baseline, item.y_position + item.height);
+            }
+        }
+        container_baseline = std::isfinite(baseline) ? baseline : synthesized_baseline;
+    }
+
+    LayoutOutput output = LayoutOutput::from_sizes_and_baselines(container_border_box, Size<float>{0.0f, 0.0f},
+                                                                 Baselines::from_first(container_baseline));
+#ifdef TAFFY_CONTENT_SIZE
+    if (direction == Direction::Rtl) {
+        output.scrollable_overflow_rect =
+            ScrollableOverflow::new_(Rect<float>{0.0f, 0.0f, 0.0f, 0.0f}, Point<bool>{true, false});
+    }
+#endif
+    output.oof_candidates = oof_candidates;
+    OofPositioningArea positioning_area;
+    positioning_area.size = absolute_position_area;
+    positioning_area.offset = absolute_position_offset;
+    output.oof_positioning_area = positioning_area;
+    return output;
+}
+
+#endif // TAFFY_GRID_LANES
+
 } // namespace grid_detail
 
 #endif // TAFFY_GRID
@@ -9037,12 +11083,21 @@ struct ContentSlot {
 
 /// An empty "slot" that avoids floats that is suitable for a box that establishes an
 /// independent formatting context (and therefore must not overlap floats) to be laid out into.
+/// Unlike `ContentSlot`, this accounts for the box's own margins, which are resolved against
+/// the containing block's edges (not float edges) and may therefore overlap floats.
 struct BfcSlot {
     std::optional<size_t> segment_id{std::nullopt};
     float x{0.0f};
     float y{0.0f};
+    /// The space available for the box's border box: the space between float edges and the
+    /// margin-inset containing block edges.
     float border_width{0.0f};
+    /// The width that an auto width resolves to (before applying min/max constraints and the
+    /// negative-margin lower bound).
     float stretch_width{0.0f};
+    /// How far down from the slot's top its widths stay valid: a box taller than this may be
+    /// beside further floats.
+    float height{0.0f};
 };
 
 /// A floated box
@@ -9056,18 +11111,59 @@ struct PlacedFloatedBox {
     float y{0.0f};
 };
 
+/// The inset on the side that a box floated in `direction` is floated towards
+inline float float_inset_for_direction(const FloatInsets& insets, FloatDirection direction) {
+    return direction == FloatDirection::Left ? insets.left : insets.right;
+}
+inline float& float_inset_for_direction_mut(FloatInsets& insets, FloatDirection direction) {
+    return direction == FloatDirection::Left ? insets.left : insets.right;
+}
+/// The opposite side: `Right` for `Left` and `Left` for `Right`
+inline constexpr FloatDirection float_direction_opposite(FloatDirection direction) {
+    return direction == FloatDirection::Left ? FloatDirection::Right : FloatDirection::Left;
+}
+
+/// Whether a float occupies horizontal space on this side.
+inline bool float_insets_has_float(const FloatInsets& insets, FloatDirection side) {
+    return float_inset_for_direction(insets, side) != -std::numeric_limits<float>::infinity();
+}
+
+/// Whether either edge would narrow the space left by `other`.
+inline bool float_insets_narrows(const FloatInsets& insets, const FloatInsets& other) {
+    return insets.left > other.left || insets.right > other.right;
+}
+
+/// The larger of the two insets on each side
+inline FloatInsets float_insets_max(const FloatInsets& a, const FloatInsets& b) {
+    return FloatInsets{std::max(a.left, b.left), std::max(a.right, b.right)};
+}
+
 /// Whether a floated box of the given width fits horizontally given the float insets
 /// (`float_insets`) and containing block insets (`cb_insets`) that apply to it.
+///
+/// A float is normally placed at the further-in of the float edge and the containing block
+/// edge on the side it is floated towards (its "lead" side). From that position it must:
+///
+///   - not overlap any float on the opposite ("trail") side (CSS2 9.5.1 rule 3), and
+///   - not extend past the containing block's trail edge if there is a float on its lead
+///     side (CSS2 9.5.1 rule 7: a float may only stick out of its containing block if it
+///     is already as far towards its float direction as possible).
+///
+/// Note that a float which is not constrained by other floats *may* overflow its
+/// containing block's trail edge (rules 1 and 7).
 inline bool float_fits_horizontally(
     float width, FloatDirection direction, float bfc_width,
-    const float float_insets[2], const float cb_insets[2]) {
-    int lead = direction == FloatDirection::Left ? 0 : 1;
-    int trail = 1 - lead;
-    float x_inset = std::max(float_insets[lead], cb_insets[lead]);
+    const FloatInsets& float_insets, const FloatInsets& cb_insets) {
+    const FloatDirection lead = direction;
+    const FloatDirection trail = float_direction_opposite(direction);
+    float x_inset = std::max(float_inset_for_direction(float_insets, lead),
+                             float_inset_for_direction(cb_insets, lead));
     bool fits_opposite_floats =
-        float_insets[trail] == 0.0f || x_inset + width <= bfc_width - float_insets[trail] + FIT_TOLERANCE;
+        !float_insets_has_float(float_insets, trail)
+        || x_inset + width <= bfc_width - float_inset_for_direction(float_insets, trail) + FIT_TOLERANCE;
     bool fits_containing_block =
-        float_insets[lead] == 0.0f || x_inset + width <= bfc_width - cb_insets[trail] + FIT_TOLERANCE;
+        !float_insets_has_float(float_insets, lead)
+        || x_inset + width <= bfc_width - float_inset_for_direction(cb_insets, trail) + FIT_TOLERANCE;
     return fits_opposite_floats && fits_containing_block;
 }
 
@@ -9075,43 +11171,50 @@ inline bool float_fits_horizontally(
 struct Segment {
     float y_start{0.0f};
     float y_end{0.0f};
-    /// Left inset in slot 0. Right inset in slot 1.
-    float insets[2]{0.0f, 0.0f};
-    /// Whether a float actually occupies the left (slot 0) / right (slot 1) inset.
-    bool has_float[2]{false, false};
+    /// Only the edges of floats occupying this segment, relative to the BFC.
+    FloatInsets insets{};
 
     bool y_contains(float v) const { return y_start <= v && v < y_end; }
 
     /// Whether the segment can fit the passed floated box (in the horizontal axis)
+    ///
+    /// See `float_fits_horizontally` for the details of the fit rules.
     bool fits_float_width(
-        Size<float> floated_box, FloatDirection direction, float bfc_width, const float cb_insets[2]) const {
+        Size<float> floated_box, FloatDirection direction, float bfc_width, const FloatInsets& cb_insets) const {
         return float_fits_horizontally(floated_box.width, direction, bfc_width, insets, cb_insets);
     }
 };
 
 /// Helper type for placing a single floated box
+///
+/// Given a pinned starting y position, this type helps determine if there is any x position
+/// such that there is sufficient horizontal space for the box accross it's entire height.
 struct FloatFitter {
+    /// The overall width of the Block Formatting Context
     float bfc_width{0.0f};
+    /// The total height of the set of segments currently being considered
     double slot_height{0.0};
-    float float_insets[2]{0.0f, 0.0f};
-    float cb_insets[2]{0.0f, 0.0f};
+    /// The union of the float insets of the set of segments currently being considered
+    FloatInsets float_insets{};
+    /// The insets of the box's containing block from the edges of the Block Formatting Context
+    FloatInsets cb_insets{};
 
-    FloatFitter(float bfc_width_in, float slot_height_in, const float cb_insets_in[2])
-        : bfc_width(bfc_width_in), slot_height(static_cast<double>(slot_height_in)) {
-        cb_insets[0] = cb_insets_in[0];
-        cb_insets[1] = cb_insets_in[1];
-    }
+    FloatFitter(float bfc_width_in, float slot_height_in, const FloatInsets& cb_insets_in)
+        : bfc_width(bfc_width_in), slot_height(static_cast<double>(slot_height_in)),
+          float_insets(FloatInsets_NO_FLOATS), cb_insets(cb_insets_in) {}
 
-    void union_insets(const float insets[2]) {
-        float_insets[0] = std::max(float_insets[0], insets[0]);
-        float_insets[1] = std::max(float_insets[1], insets[1]);
-    }
+    /// Union the insets of another segment. This is a "max" of the insets on each side.
+    void union_insets(const FloatInsets& insets) { float_insets = float_insets_max(float_insets, insets); }
 
+    /// The inset from the edge of the BFC (on the side the box is floated towards) that the
+    /// box would be placed at given the currently accounted for insets
     float placed_inset(FloatDirection direction) const {
-        int lead = direction == FloatDirection::Left ? 0 : 1;
-        return std::max(float_insets[lead], cb_insets[lead]);
+        return std::max(float_inset_for_direction(float_insets, direction),
+                        float_inset_for_direction(cb_insets, direction));
     }
 
+    /// Given the currently accounted for insets, check whether there is an x position
+    /// such that the box fits horizontally.
     bool fits_horizontally(float width, FloatDirection direction) const {
         return float_fits_horizontally(width, direction, bfc_width, float_insets, cb_insets);
     }
@@ -9123,6 +11226,8 @@ struct FloatFitter {
 
 /// A context for placing floated boxes
 struct FloatContext {
+    /// The available space constraint that applies to the root Block Formatting Context
+    /// for which this `FloatContext` manages floats.
     float available_width{0.0f};
     bool has_floats{false};
     std::vector<PlacedFloatedBox> left_floats{};
@@ -9140,6 +11245,7 @@ struct FloatContext {
 
     bool has_floats_() const { return has_floats; }
 
+    /// Whether the float context contains any floats that extend to or below min_y
     bool has_active_floats(float min_y) const {
         return has_floats && !segments.empty() && segments.back().y_end > min_y;
     }
@@ -9154,8 +11260,10 @@ struct FloatContext {
     void subdivide_segment(size_t idx, float divide_at_y) {
         Segment old_segment = segments[idx];
         assert(old_segment.y_contains(divide_at_y) && old_segment.y_start != divide_at_y);
-        Segment new_segment = old_segment;
+        Segment new_segment;
+        new_segment.insets = old_segment.insets;
         new_segment.y_start = divide_at_y;
+        new_segment.y_end = old_segment.y_end;
         segments[idx].y_end = divide_at_y;
         segments.insert(segments.begin() + (idx + 1), new_segment);
     }
@@ -9177,7 +11285,7 @@ struct FloatContext {
     /// Position a floated box with the context, returning the (x, y) coordinates.
     Point<float> place_floated_box(
         uint64_t id, Size<float> floated_box, float min_y,
-        const float containing_block_insets[2], FloatDirection direction, Clear clear) {
+        const FloatInsets& containing_block_insets, FloatDirection direction, Clear clear) {
         has_floats = true;
 
         PlacedFloatedBox placed_floated_box =
@@ -9201,9 +11309,7 @@ struct FloatContext {
     /// Inner implementation of float placement, split into a separate function so that it can early-return
     PlacedFloatedBox place_floated_box_inner(
         uint64_t id, Size<float> floated_box, float min_y,
-        const float containing_block_insets[2], FloatDirection direction, Clear clear) {
-        int slot = direction == FloatDirection::Left ? 0 : 1;
-
+        const FloatInsets& containing_block_insets, FloatDirection direction, Clear clear) {
         // Floats (including zero-sized floats) that occupy no segment still constrain the
         // position of later boxes: rule 5 (a float may not be higher than the top of any
         // earlier float) and `clear` (which clears past the bottom of floats on the
@@ -9213,19 +11319,23 @@ struct FloatContext {
         std::optional<float> ct = cleared_threshold(clear);
         if (ct.has_value()) min_y = std::max(min_y, *ct);
 
-        // Ensure that float starts at or after the last placed float in either direction
-        // (CSS2 float rule 5) and respects "clear"
+        // Ensure that float:
+        //    - Starts at or after the last placed float in either direction (CSS2 float rule 5:
+        //      "The outer top of a floating box may not be higher than the outer top of any block
+        //      or floated box generated by an element earlier in the source document")
+        //    - Respects "clear"
         size_t float_start = std::max(last_placed_start[0], last_placed_start[1]);
         size_t hwm;
         switch (clear) {
-            case Clear::Left: hwm = std::max(float_start, last_placed_end[0] + 1); break;
-            case Clear::Right: hwm = std::max(float_start, last_placed_end[1] + 1); break;
-            case Clear::Both: hwm = std::max(last_placed_end[0], last_placed_end[1]) + 1; break;
+            case Clear::Left: hwm = std::max(float_start, last_placed_end[0]); break;
+            case Clear::Right: hwm = std::max(float_start, last_placed_end[1]); break;
+            case Clear::Both: hwm = std::max(last_placed_end[0], last_placed_end[1]); break;
             case Clear::None:
             default: hwm = float_start; break;
         }
 
         // Ensure that float is placed in a segment at or below "min_y"
+        // (ensuring that it is placed at or below min_y within it's segment happens below)
         size_t start_idx = segments.size();
         for (size_t i = hwm; i < segments.size(); ++i) {
             if (segments[i].y_end > min_y) { start_idx = i; break; }
@@ -9239,19 +11349,22 @@ struct FloatContext {
         bool done = false;
 
         // Loop over remaining segments, trying to place the float in a position
-        // that has space to accommodate it.
+        // that has space to accomodate it.
         while (!done) {
-            // Start segment does not exist: no existing segment can accommodate the float so
-            // a new segment below all existing segments will be created.
+            // Start segment does not exist:
+            //
+            // This means no existing segment can accomodate the float so we must create a new
+            // segment below all existing segments. A new segment will always have space for
+            // the float, so we can exit the loop at this point.
             if (start_idx >= segments.size()) {
-                placed_inset = containing_block_insets[slot];
+                placed_inset = float_inset_for_direction(containing_block_insets, direction);
                 break;
             }
 
             const Segment& start_segment = segments[start_idx];
 
-            // Candidate start segment doesn't have (horizontal) space for the float: retry
-            // with the next segment
+            // Candidate start segment doesn't have (horizontal) space for the float:
+            // => retry with the next segment
             if (!start_segment.fits_float_width(floated_box, direction, available_width, containing_block_insets)) {
                 start_idx += 1;
                 end_idx = std::max(end_idx, start_idx);
@@ -9264,9 +11377,15 @@ struct FloatContext {
             fitter.union_insets(start_segment.insets);
 
             // Pinning the start segment, loop over segments starting with the start segment
-            // to find the end segment
+            // to find the end segment:
+            //   - The selected segment range must have enough height to contain the float
+            //   - All of the segments in the range must have enough horizontal width to contain the float
             bool restart_outer = false;
             while (!restart_outer) {
+                // End segment does not exist:
+                //
+                // This means no existing segment can accomodate the float so we must create a new
+                // segment below all existing segments
                 if (end_idx >= segments.size()) {
                     have_start = true;
                     have_end = false;
@@ -9276,6 +11395,11 @@ struct FloatContext {
                 }
 
                 const Segment& end_segment = segments[end_idx];
+
+                // Check horizontal fit
+                //
+                // If it does not fit horizontally then it will never fit in this position, so
+                // continue the outer loop to find and check a new position
                 fitter.union_insets(end_segment.insets);
                 if (!fitter.fits_horizontally(floated_box.width, direction)) {
                     start_idx += 1;
@@ -9284,6 +11408,10 @@ struct FloatContext {
                     break;
                 }
 
+                // Check vertical fit
+                //
+                // If it does not (yet) fit vertically then continue the inner loop to add another
+                // segment to the range of segments we are placing the float in
                 if (end_idx != start_idx) {
                     fitter.add_height(end_segment.y_end - end_segment.y_start);
                 }
@@ -9300,41 +11428,35 @@ struct FloatContext {
             }
         }
 
-        // Short-circuit for zero-height boxes. Zero-width boxes are still recorded in segments:
-        // their edge acts as an obstacle that boxes establishing an independent formatting
-        // context may not be placed to the outside of (e.g. via a negative margin).
-        if (floated_box.height == 0.0f) {
-            PlacedFloatedBox out;
-            out.id = id;
-            out.width = floated_box.width;
-            out.height = floated_box.height;
-            out.y = start_y;
-            out.x_inset = placed_inset;
-            return out;
-        }
-
         // Handle case where floated box is placed after all existing segments
         if (!have_start) {
+            // Before the first float, the context is float-free all the way up: the first float
+            // gets an empty segment above it like any other float placed below all segments, so
+            // that content positioned above it (e.g. by a negative margin) is not moved down to
+            // it. The first float itself may be above the top of the block formatting context
+            // (`y < 0`): its containing block (CSS2 float rule 4) may be pulled up by a negative
+            // margin.
             float last_y_end = segments.empty() ? neg_inf : segments.back().y_end;
             if (start_y > last_y_end) {
                 Segment blank;
                 blank.y_start = last_y_end;
                 blank.y_end = start_y;
+                blank.insets = FloatInsets_NO_FLOATS;
                 segments.push_back(blank);
             }
 
             float float_start_y = std::max(last_y_end, start_y);
 
-            float insets[2] = {containing_block_insets[0], containing_block_insets[1]};
-            insets[slot] += floated_box.width;
+            // A float whose margin box has no width takes up no horizontal space, so nothing has to avoid it.
+            // It still gets a segment so that it affects `clear` and the placement of later floats.
+            FloatInsets insets = FloatInsets_NO_FLOATS;
+            if (floated_box.width > 0.0f) {
+                float_inset_for_direction_mut(insets, direction) = placed_inset + floated_box.width;
+            }
             Segment seg;
             seg.y_start = float_start_y;
             seg.y_end = float_start_y + floated_box.height;
-            seg.insets[0] = insets[0];
-            seg.insets[1] = insets[1];
-            seg.has_float[0] = false;
-            seg.has_float[1] = false;
-            seg.has_float[slot] = true;
+            seg.insets = insets;
             segments.push_back(seg);
 
             size_t new_start_idx = segments.size() - 1;
@@ -9346,7 +11468,7 @@ struct FloatContext {
             out.width = floated_box.width;
             out.height = floated_box.height;
             out.y = float_start_y;
-            out.x_inset = containing_block_insets[slot];
+            out.x_inset = placed_inset;
             return out;
         }
 
@@ -9362,20 +11484,30 @@ struct FloatContext {
             if (have_end) end_idx += 1;
         }
 
+        // A zero-height float takes up no vertical space, but still narrows content and floats
+        // whose vertical extent crosses its position, so it gets its own zero-height segment
+        if (floated_box.height == 0.0f) {
+            Segment segment = segments[s_idx];
+            Segment zero_height;
+            zero_height.y_start = start_y;
+            zero_height.y_end = start_y;
+            zero_height.insets = segment.insets;
+            segments.insert(segments.begin() + static_cast<std::ptrdiff_t>(s_idx), zero_height);
+            have_end = true;
+            end_idx = s_idx;
+        }
+
         size_t e_idx;
         if (!have_end) {
             // The float extends below all existing segments: add a segment for the part of it
-            // below the last segment
+            // below the last segment (its insets are set along with the other segments below)
             float last_y_end = segments.back().y_end;
             float end_y = start_y + floated_box.height;
             if (end_y > last_y_end) {
                 Segment seg;
                 seg.y_start = last_y_end;
                 seg.y_end = end_y;
-                seg.insets[0] = containing_block_insets[0];
-                seg.insets[1] = containing_block_insets[1];
-                seg.has_float[0] = false;
-                seg.has_float[1] = false;
+                seg.insets = FloatInsets_NO_FLOATS;
                 segments.push_back(seg);
             }
             e_idx = segments.size() - 1;
@@ -9384,21 +11516,29 @@ struct FloatContext {
             float end_y = start_y + floated_box.height;
 
             // Due to floating point imprecision, `end_y` may coincide with (or fall before)
-            // the start of the end segment: walk back to the segment that contains `end_y`.
+            // the start of the end segment even though the sum of the candidate segment
+            // heights was computed as sufficient. In that case the float effectively ends at
+            // the boundary of the previous segment, so walk back to the segment that actually
+            // contains `end_y`.
             while (e_idx > s_idx && end_y <= segments[e_idx].y_start) {
                 e_idx -= 1;
             }
 
+            // Only subdivide if `end_y` falls strictly within the segment. If it lands on
+            // (or, due to floating point imprecision, beyond) a segment boundary then no
+            // subdivision is needed.
             if (segments[e_idx].y_start < end_y && end_y < segments[e_idx].y_end) {
                 subdivide_segment(e_idx, end_y);
             }
         }
 
         // Update inset for the range of segments that the float is placed in
-        float placed_inset_plus_width = placed_inset + floated_box.width;
-        for (size_t i = s_idx; i <= e_idx; ++i) {
-            segments[i].insets[slot] = placed_inset_plus_width;
-            segments[i].has_float[slot] = true;
+        // (a float whose margin box has no width takes up no horizontal space, so it leaves the insets alone)
+        if (floated_box.width > 0.0f) {
+            float placed_inset_plus_width = placed_inset + floated_box.width;
+            for (size_t i = s_idx; i <= e_idx; ++i) {
+                float_inset_for_direction_mut(segments[i].insets, direction) = placed_inset_plus_width;
+            }
         }
 
         update_last_placed_float(direction, s_idx, e_idx + 1);
@@ -9413,6 +11553,8 @@ struct FloatContext {
     }
 
     /// Get the end segment of the last float on side(s) specified by the clear parameter (if any)
+    ///
+    /// Returns `None` if no float has been placed on the relevant side(s)
     std::optional<size_t> cleared_segment(Clear clear) const {
         size_t left_end = last_placed_end[0];
         size_t right_end = last_placed_end[1];
@@ -9444,23 +11586,32 @@ struct FloatContext {
     }
 
     /// Search for a space suitable for laying out non-floated content into
+    ///
+    /// The returned slot avoids the floats beside any part of `height` below its top edge (a line
+    /// box is shortened by every float its vertical extent intersects). The slot's `height` is
+    /// how far down from its top edge its width stays valid: content taller than that may be
+    /// beside further floats.
     ContentSlot find_content_slot(
-        float min_y, const float containing_block_insets[2], Clear clear, std::optional<size_t> after) const {
+        float min_y, float height, const FloatInsets& containing_block_insets, Clear clear,
+        std::optional<size_t> after) const {
         ContentSlot none_slot;
         none_slot.segment_id = std::nullopt;
-        none_slot.x = containing_block_insets[0];
+        none_slot.x = containing_block_insets.left;
         none_slot.y = min_y;
-        none_slot.width = available_width - containing_block_insets[0] - containing_block_insets[1];
+        none_slot.width = available_width - containing_block_insets.left - containing_block_insets.right;
         none_slot.height = std::numeric_limits<float>::infinity();
 
         if (!has_active_floats(min_y)) return none_slot;
 
+        // Clearance clears past the bottom of floats on the relevant side, including
+        // zero-sized floats which occupy no segment
         std::optional<float> ct = cleared_threshold(clear);
         if (ct.has_value()) min_y = std::max(min_y, *ct);
 
+        // The min starting segment index
         size_t at_least = after.has_value() ? *after + 1 : 0;
         std::optional<size_t> cleared = cleared_segment(clear);
-        size_t hwm = std::max(at_least, cleared.has_value() ? *cleared + 1 : 0);
+        size_t hwm = std::max(at_least, cleared.has_value() ? *cleared : size_t(0));
 
         size_t start_idx = segments.size();
         for (size_t i = hwm; i < segments.size(); ++i) {
@@ -9469,43 +11620,85 @@ struct FloatContext {
 
         if (start_idx < segments.size()) {
             const Segment& segment = segments[start_idx];
-            float inset_left = std::max(segment.insets[0], containing_block_insets[0]);
-            float inset_right = std::max(segment.insets[1], containing_block_insets[1]);
+            float y = std::max(segment.y_start, min_y);
+            float end_y = y + height;
+
+            // Combine the insets of every segment beside the content's height, then extend
+            // the slot down over any further segments that don't narrow it
+            FloatInsets insets = float_insets_max(containing_block_insets, segment.insets);
+            float slot_height = std::numeric_limits<float>::infinity();
+            for (size_t i = start_idx + 1; i < segments.size(); ++i) {
+                const Segment& seg = segments[i];
+                if (seg.y_start < end_y) {
+                    insets = float_insets_max(insets, seg.insets);
+                } else if (float_insets_narrows(seg.insets, insets)) {
+                    slot_height = seg.y_start - y;
+                    break;
+                }
+            }
+
             ContentSlot slot;
             slot.segment_id = start_idx;
-            slot.x = inset_left;
-            slot.y = std::max(segment.y_start, min_y);
-            slot.width = available_width - inset_left - inset_right;
-            slot.height = std::numeric_limits<float>::infinity();
+            slot.x = insets.left;
+            slot.y = y;
+            slot.width = available_width - insets.left - insets.right;
+            slot.height = slot_height;
             return slot;
         }
+
+        // Below all floats
+        none_slot.y = std::max(segments.empty() ? min_y : segments.back().y_end, min_y);
         return none_slot;
     }
 
     /// Search for a space suitable for laying out a box that establishes an independent
     /// formatting context (whose border box must not overlap floats).
+    ///
+    /// The box's margins are resolved against the containing block's content edges. When there
+    /// are floats beside the box:
+    ///
+    ///   - The leading margin (in flow direction) positions the border box's leading edge, but
+    ///     may be partially or fully "absorbed" by a float on the leading side (the border edge
+    ///     is the further-in of the float edge and the margin-inset containing block edge), and
+    ///     a negative leading margin does not move the border edge past the float edge. When no
+    ///     float intrudes on the leading side the margin applies as usual, and a negative margin
+    ///     may move the border edge outside the containing block.
+    ///   - The trailing margin is subtracted from the width an auto width resolves to (except
+    ///     for any part of it that overlaps a float on the trailing side). When a float intrudes
+    ///     on the trailing side, the trailing margin does not affect whether a box of a given
+    ///     width fits in the slot: the trailing margin may overflow the containing block edge.
+    ///     When no float intrudes on the trailing side the margin applies as usual, and a
+    ///     negative margin lets the border box extend outside the containing block.
+    ///
+    /// When there are no floats beside the box, its (possibly negative) margins apply as usual.
+    ///
+    /// The box must not overlap floats beside any part of `min_height` (a lower bound on the
+    /// height of its border box) below its top edge: e.g. a box pulled up above a float by a
+    /// negative top margin may only stay there if it also fits beside that float.
     BfcSlot find_bfc_slot(
-        float min_y, const float containing_block_insets[2], const float margins[2],
+        float min_y, float min_height, const FloatInsets& containing_block_insets, const FloatInsets& margins,
         Direction direction, Clear clear, std::optional<size_t> after) const {
-        float margin_insets[2] = {
-            containing_block_insets[0] + margins[0],
-            containing_block_insets[1] + margins[1]};
-        float no_float_width = available_width - margin_insets[0] - margin_insets[1];
+        FloatInsets margin_insets = containing_block_insets + margins;
+        float no_float_width = available_width - margin_insets.left - margin_insets.right;
         BfcSlot no_float_slot;
         no_float_slot.segment_id = std::nullopt;
-        no_float_slot.x = margin_insets[0];
+        no_float_slot.x = margin_insets.left;
         no_float_slot.y = min_y;
         no_float_slot.border_width = no_float_width;
         no_float_slot.stretch_width = no_float_width;
+        no_float_slot.height = std::numeric_limits<float>::infinity();
 
         if (!has_active_floats(min_y)) return no_float_slot;
 
+        // Clearance clears past the bottom of floats on the relevant side, including
+        // zero-sized floats which occupy no segment
         std::optional<float> ct = cleared_threshold(clear);
         if (ct.has_value()) min_y = std::max(min_y, *ct);
 
+        // The min starting segment index
         size_t at_least = after.has_value() ? *after + 1 : 0;
         std::optional<size_t> cleared = cleared_segment(clear);
-        size_t hwm = std::max(at_least, cleared.has_value() ? *cleared + 1 : 0);
+        size_t hwm = std::max(at_least, cleared.has_value() ? *cleared : size_t(0));
 
         size_t start_idx = segments.size();
         for (size_t i = hwm; i < segments.size(); ++i) {
@@ -9514,54 +11707,88 @@ struct FloatContext {
 
         if (start_idx >= segments.size()) {
             BfcSlot slot = no_float_slot;
-            float last_end = segments.empty() ? min_y : segments.back().y_end;
-            slot.y = std::max(last_end, min_y);
+            slot.y = std::max(segments.empty() ? min_y : segments.back().y_end, min_y);
             return slot;
         }
 
         const Segment& segment = segments[start_idx];
-        int lead = direction == Direction::Ltr ? 0 : 1;
-        int trail = 1 - lead;
-        bool has_lead_float = segment.has_float[lead];
-        bool has_trail_float = segment.has_float[trail];
-        float fit_insets[2] = {0.0f, 0.0f};
-        float stretch_insets[2] = {0.0f, 0.0f};
-        fit_insets[lead] = has_lead_float
-            ? std::max(segment.insets[lead], margin_insets[lead])
-            : margin_insets[lead];
-        stretch_insets[lead] = fit_insets[lead];
-        if (has_trail_float) {
-            fit_insets[trail] = std::max(segment.insets[trail], containing_block_insets[trail]);
-        } else {
-            // A positive trailing margin may overflow the containing block edge (it does
-            // not affect fit), but a negative one widens the space for the border box
-            fit_insets[trail] = std::min(margin_insets[trail], containing_block_insets[trail]);
+        float y = std::max(segment.y_start, min_y);
+
+        // Combine the float insets of every segment beside the box's minimum height, then
+        // extend the slot down over any further segments that don't narrow it
+        FloatInsets insets = segment.insets;
+        size_t next_idx = start_idx + 1;
+        while (next_idx < segments.size() && segments[next_idx].y_start < y + min_height) {
+            insets = float_insets_max(insets, segments[next_idx].insets);
+            next_idx += 1;
         }
-        stretch_insets[trail] = has_trail_float
-            ? std::max(segment.insets[trail], margin_insets[trail])
-            : margin_insets[trail];
+        float slot_height = std::numeric_limits<float>::infinity();
+        for (size_t i = next_idx; i < segments.size(); ++i) {
+            if (float_insets_narrows(segments[i].insets, insets)) {
+                slot_height = segments[i].y_start - y;
+                break;
+            }
+        }
+
+        const FloatDirection lead = direction == Direction::Ltr ? FloatDirection::Left : FloatDirection::Right;
+        const FloatDirection trail = float_direction_opposite(lead);
+        bool has_lead_float = float_insets_has_float(insets, lead);
+        bool has_trail_float = float_insets_has_float(insets, trail);
+        FloatInsets fit_insets = FloatInsets_ZERO;
+        FloatInsets stretch_insets = FloatInsets_ZERO;
+        // A negative margin on the side without a float does not widen the space beside a float
+        // on the other side: the box stays within the containing block edge there, and moves
+        // below the float if its border box no longer fits
+        float_inset_for_direction_mut(fit_insets, lead) =
+            has_lead_float ? std::max(float_inset_for_direction(insets, lead),
+                                      float_inset_for_direction(margin_insets, lead))
+            : has_trail_float ? std::max(float_inset_for_direction(margin_insets, lead),
+                                         float_inset_for_direction(containing_block_insets, lead))
+                              : float_inset_for_direction(margin_insets, lead);
+        float_inset_for_direction_mut(stretch_insets, lead) = float_inset_for_direction(fit_insets, lead);
+        float_inset_for_direction_mut(fit_insets, trail) =
+            has_trail_float ? std::max(float_inset_for_direction(insets, trail),
+                                       float_inset_for_direction(containing_block_insets, trail))
+            : has_lead_float ? float_inset_for_direction(containing_block_insets, trail)
+                             : std::min(float_inset_for_direction(margin_insets, trail),
+                                        float_inset_for_direction(containing_block_insets, trail));
+        float_inset_for_direction_mut(stretch_insets, trail) =
+            has_trail_float ? std::max(float_inset_for_direction(insets, trail),
+                                       float_inset_for_direction(margin_insets, trail))
+            : has_lead_float ? std::max(float_inset_for_direction(margin_insets, trail),
+                                        float_inset_for_direction(containing_block_insets, trail))
+                             : float_inset_for_direction(margin_insets, trail);
 
         BfcSlot slot;
         slot.segment_id = start_idx;
-        slot.x = fit_insets[0];
-        slot.y = std::max(segment.y_start, min_y);
-        slot.border_width = available_width - fit_insets[0] - fit_insets[1];
-        slot.stretch_width = available_width - stretch_insets[0] - stretch_insets[1];
+        slot.x = fit_insets.left;
+        slot.y = y;
+        slot.border_width = available_width - fit_insets.left - fit_insets.right;
+        slot.stretch_width = available_width - stretch_insets.left - stretch_insets.right;
+        slot.height = slot_height;
         return slot;
     }
 };
 
 /// Context for computing the intrinsic width contribution of a set of floats
 struct FloatIntrinsicWidthCalculator {
+    /// The available width of the container
     AvailableSpace available_width{};
+    /// The running sums of the widths of adjacent uncleared floats on each side (left, right)
     float side_sums[2]{0.0f, 0.0f};
+    /// The running total intrinsic width contribution
     float contribution{0.0f};
+    /// The widest single float (the floats' min-content contribution)
     float widest{0.0f};
 
     explicit FloatIntrinsicWidthCalculator(AvailableSpace available_width_in) : available_width(available_width_in) {}
 
+    /// Add a float to the computation
     void add_float(float width, FloatDirection direction, Clear clear) {
         if (available_width.type == AvailableSpace::Definite || available_width.type == AvailableSpace::MaxContent) {
+            // Definite available width means the container is being fit-content sized
+            // (e.g. it is itself a float being shrink-to-fit sized). The floats' max-content
+            // contribution (widths summed) is clamped by the available width in `result`.
             // A float that clears a side is placed below the floats on that side, so its
             // width does not accumulate with theirs.
             if (clear == Clear::Left || clear == Clear::Both) side_sums[0] = 0.0f;
@@ -9574,8 +11801,12 @@ struct FloatIntrinsicWidthCalculator {
         widest = std::max(widest, width);
     }
 
+    /// Get the computed float contribution to intrinsic width
     float result() const {
         if (available_width.type == AvailableSpace::Definite) {
+            // Fit-content sizing: clamp the max-content contribution between the available
+            // width and the min-content contribution (floats narrow by wrapping onto new
+            // bands, but never below the widest single float).
             return std::max(std::min(contribution, available_width.value), widest);
         }
         return contribution;
@@ -9888,8 +12119,8 @@ struct AdjoiningFloats {
 struct BlockContext {
     BlockFormattingContext* bfc{nullptr};
     float y_offset{0.0f};
-    float insets[2]{0.0f, 0.0f};
-    float content_box_insets[2]{0.0f, 0.0f};
+    FloatInsets insets{};
+    FloatInsets content_box_insets{};
     float float_content_contribution{-std::numeric_limits<float>::infinity()};
     bool is_root{false};
 #ifdef TAFFY_FLOAT_LAYOUT
@@ -9899,14 +12130,12 @@ struct BlockContext {
 
     bool is_bfc_root() const { return is_root; }
 
-    BlockContext sub_context(float additional_y_offset, const float insets_in[2]) const {
+    BlockContext sub_context(float additional_y_offset, const FloatInsets& insets_in) const {
         BlockContext ctx;
         ctx.bfc = bfc;
         ctx.y_offset = y_offset + additional_y_offset;
-        ctx.insets[0] = insets[0] + insets_in[0];
-        ctx.insets[1] = insets[1] + insets_in[1];
-        ctx.content_box_insets[0] = ctx.insets[0];
-        ctx.content_box_insets[1] = ctx.insets[1];
+        ctx.insets = insets + insets_in;
+        ctx.content_box_insets = ctx.insets;
         ctx.float_content_contribution = -std::numeric_limits<float>::infinity();
         ctx.is_root = false;
 #ifdef TAFFY_FLOAT_LAYOUT
@@ -9917,9 +12146,8 @@ struct BlockContext {
         return ctx;
     }
 
-    void apply_content_box_inset(const float content_box_x_insets[2]) {
-        content_box_insets[0] = insets[0] + content_box_x_insets[0];
-        content_box_insets[1] = insets[1] + content_box_x_insets[1];
+    void apply_content_box_inset(const FloatInsets& content_box_x_insets) {
+        content_box_insets = insets + content_box_x_insets;
     }
 
 #ifdef TAFFY_FLOAT_LAYOUT
@@ -9935,7 +12163,7 @@ struct BlockContext {
         Point<float> pos = bfc->float_context.place_floated_box(
             id, floated_box, min_y + y_offset, content_box_insets, direction, clear);
         pos.y -= y_offset;
-        pos.x -= insets[0];
+        pos.x -= insets.left;
         float_content_contribution = std::max(float_content_contribution, pos.y + floated_box.height);
         return pos;
     }
@@ -9949,31 +12177,33 @@ struct BlockContext {
         const auto& lf = bfc->float_context.left_floats;
         for (size_t i = mark.left; i < lf.size(); ++i) {
             Point<float> pos = bfc->float_context.placed_position(lf[i], FloatDirection::Left);
-            out.push_back({lf[i].id, Point<float>{pos.x - insets[0], pos.y - y_offset}});
+            out.push_back({lf[i].id, Point<float>{pos.x - insets.left, pos.y - y_offset}});
         }
         const auto& rf = bfc->float_context.right_floats;
         for (size_t i = mark.right; i < rf.size(); ++i) {
             Point<float> pos = bfc->float_context.placed_position(rf[i], FloatDirection::Right);
-            out.push_back({rf[i].id, Point<float>{pos.x - insets[0], pos.y - y_offset}});
+            out.push_back({rf[i].id, Point<float>{pos.x - insets.left, pos.y - y_offset}});
         }
         return out;
     }
 
-    float_layout::ContentSlot find_content_slot(float min_y, Clear clear, std::optional<size_t> after) const {
+    /// Search a space suitable for laying out non-floated content of the given height into
+    float_layout::ContentSlot find_content_slot(
+        float min_y, float height, Clear clear, std::optional<size_t> after) const {
         float_layout::ContentSlot slot =
-            bfc->float_context.find_content_slot(min_y + y_offset, content_box_insets, clear, after);
+            bfc->float_context.find_content_slot(min_y + y_offset, height, content_box_insets, clear, after);
         slot.y -= y_offset;
-        slot.x -= insets[0];
+        slot.x -= insets.left;
         return slot;
     }
 
     float_layout::BfcSlot find_bfc_slot(
-        float min_y, const float margins[2], Direction direction, Clear clear,
+        float min_y, float min_height, const FloatInsets& margins, Direction direction, Clear clear,
         std::optional<size_t> after) const {
-        float_layout::BfcSlot slot =
-            bfc->float_context.find_bfc_slot(min_y + y_offset, content_box_insets, margins, direction, clear, after);
+        float_layout::BfcSlot slot = bfc->float_context.find_bfc_slot(
+            min_y + y_offset, min_height, content_box_insets, margins, direction, clear, after);
         slot.y -= y_offset;
-        slot.x -= insets[0];
+        slot.x -= insets.left;
         return slot;
     }
 
@@ -10037,6 +12267,10 @@ struct BlockItem {
     uint32_t order{0};
     bool is_table{false};
     bool is_compressible_replaced{false};
+    /// For compressible replaced items, the cap on their min-content contribution from a
+    /// percentage `width` or `max-width` resolved against zero
+    /// <https://drafts.csswg.org/css-sizing-3/#replaced-percentage-min-contribution>
+    std::optional<float> min_content_width_cap{std::nullopt};
     bool is_in_same_bfc{false};
 #ifdef TAFFY_FLOAT_LAYOUT
     Float float_{Float::None};
@@ -10187,12 +12421,25 @@ std::vector<BlockItem> generate_item_list(Tree& tree, NodeId node, SizeOpt node_
         bool is_table = child_style.item_is_table;
         bool is_compressible_replaced =
             child_style.item_is_replaced || child_style.item_is_compressible_replaced;
+        // For compressible replaced items, the cap on their min-content contribution from a
+        // percentage `width` or `max-width` resolved against zero
+        // <https://drafts.csswg.org/css-sizing-3/#replaced-percentage-min-contribution>
+        std::optional<float> min_content_width_cap;
+        if (is_compressible_replaced) {
+            std::optional<float> width = maybe_resolve(child_style.size.width, std::optional<float>(0.0f));
+            std::optional<float> max_width = maybe_resolve(child_style.max_size.width, std::optional<float>(0.0f));
+            min_content_width_cap = width.has_value()
+                ? std::optional<float>(maybe_min_f32(*width, max_width))
+                : max_width;
+            min_content_width_cap = maybe_add(min_content_width_cap, std::optional<float>(box_sizing_adjustment.width));
+        }
         bool is_scroll = is_scroll_container(overflow.x) || is_scroll_container(overflow.y);
         Contain contain = child_style.contain;
         bool align_content_normal = !child_style.align_content.has_value()
             || child_style.align_content->keyword == AlignContentKeyword::Normal;
 
-        bool is_in_same_bfc = is_block && !is_table && !is_absolute_position(position) && is_not_floated
+        bool is_in_same_bfc = is_block && !is_table && !child_style.item_is_replaced
+            && !is_absolute_position(position) && is_not_floated
             && !is_scroll && !contain_establishes_independent_formatting_context(contain)
             && align_content_normal;
 
@@ -10201,6 +12448,7 @@ std::vector<BlockItem> generate_item_list(Tree& tree, NodeId node, SizeOpt node_
         item.order = order++;
         item.is_table = is_table;
         item.is_compressible_replaced = is_compressible_replaced;
+        item.min_content_width_cap = min_content_width_cap;
         item.is_in_same_bfc = is_in_same_bfc;
 #ifdef TAFFY_FLOAT_LAYOUT
         item.float_ = float_style;
@@ -10274,6 +12522,19 @@ float determine_content_based_container_width(
                 Size<AvailableSpace>{item_available_width, available_space.height},
                 SizingMode::InherentSize, AbsoluteAxis::Horizontal,
                 item.is_in_same_bfc ? Line_bool_TRUE : Line_bool_FALSE, measure_fn);
+            // The cap is the item's min-content contribution, so its fit-content contribution is
+            // min(max-content, max(cap, available))
+            if (item.min_content_width_cap.has_value()) {
+                std::optional<float> capped;
+                if (item_available_width.type == AvailableSpace::MinContent) {
+                    capped = maybe_max(std::min(width, *item.min_content_width_cap), item.min_size.width);
+                } else if (item_available_width.type == AvailableSpace::Definite) {
+                    capped = maybe_max(
+                        std::min(width, std::max(*item.min_content_width_cap, item_available_width.value)),
+                        item.min_size.width);
+                }
+                if (capped.has_value()) width = *capped;
+            }
         }
 
         width = std::max(width, item.padding_border_sum.width) + item_x_margin_sum;
@@ -10292,6 +12553,58 @@ float determine_content_based_container_width(
     max_child_width = std::max(max_child_width, float_contribution.result());
 #endif
     return max_child_width;
+}
+
+/// Resolve the known dimensions an in-flow block-level item is laid out with
+template <typename Tree, typename MeasureFn>
+SizeOpt block_item_known_dimensions(
+    Tree& tree, const BlockItem& item, float stretch_width, float container_inner_width,
+    std::optional<float> container_percentage_resolution_height, Rect<float> item_non_auto_margin,
+    Line<bool> children_margins_adjoin_own_edges, SizeOpt parent_size, bool is_stretch, bool is_fit_content,
+    MeasureFn& measure_fn) {
+    // Unless stretched, tables and compressible replaced elements resolve their own width
+    // <https://www.w3.org/TR/CSS22/visudet.html#block-replaced-width>
+    if ((item.is_table || item.is_compressible_replaced) && !is_stretch) {
+        return size_opt_none();
+    }
+    // The automatic width of a block-level box whose `justify-self` is neither `normal` nor `stretch`
+    // is equivalent to `fit-content` rather than `stretch`
+    Dimension width_style = (is_fit_content && item.size_style.width.is_auto())
+        ? Dimension::fit_content_keyword() : item.size_style.width;
+
+    // Items with a sizing keyword width (min-content, max-content, fit-content,
+    // fit-content(...), stretch) resolve their width either directly or by measuring
+    // the item under the corresponding available space constraint
+    std::optional<float> keyword_width;
+    std::optional<SizingKeywordResolution> width_resolution =
+        resolve_sizing_keyword(width_style, std::optional<float>(stretch_width), std::optional<float>(container_inner_width));
+    if (width_resolution.has_value()) {
+        if (width_resolution->kind == SizingKeywordResolution::Exact) {
+            keyword_width = width_resolution->exact;
+        } else {
+            keyword_width = measure_child_size(
+                tree, item.node_id, size_opt_none(), parent_size,
+                Size<AvailableSpace>{width_resolution->available, AvailableSpace::max_content()},
+                SizingMode::InherentSize, AbsoluteAxis::Horizontal,
+                // Must match the value passed when laying the item out (see `Cache`)
+                item.is_in_same_bfc ? Line_bool_TRUE : Line_bool_FALSE, measure_fn);
+        }
+    }
+
+    std::optional<float> keyword_height = resolve_stretch_height(
+        item.size_style.height, container_percentage_resolution_height, item_non_auto_margin,
+        children_margins_adjoin_own_edges);
+
+    SizeOpt out;
+    {
+        float w = item.size.width.has_value()
+            ? *item.size.width
+            : keyword_width.has_value() ? *keyword_width : stretch_width;
+        w = maybe_clamp_f32(w, item.min_size.width, item.max_size.width);
+        out.width = w;
+    }
+    out.height = item.size.height.has_value() ? item.size.height : keyword_height;
+    return size_opt_clamp(out, item.min_size, item.max_size);
 }
 
 struct FinalLayoutResult {
@@ -10337,8 +12650,7 @@ LayoutOutput compute_inner(
     Size<float> padding_border_size = padding_border.sum_axes();
     Rect<float> content_box_inset = padding_border + scrollbar_gutter;
 
-    float content_box_x_insets[2] = {content_box_inset.left, content_box_inset.right};
-    block_ctx.apply_content_box_inset(content_box_x_insets);
+    block_ctx.apply_content_box_inset(FloatInsets{content_box_inset.left, content_box_inset.right});
 
     Size<float> box_sizing_adjustment =
         style.box_sizing == BoxSizing::ContentBox ? padding_border_size : Size<float>{0.0f, 0.0f};
@@ -10451,8 +12763,8 @@ LayoutOutput compute_inner(
 #ifdef TAFFY_FLOAT_LAYOUT
         if (block_ctx.is_bfc_root()) {
             block_ctx.set_width(container_outer_width);
-            float cb_insets[2] = {resolved_content_box_inset.left, resolved_content_box_inset.right};
-            block_ctx.apply_content_box_inset(cb_insets);
+            block_ctx.apply_content_box_inset(
+                FloatInsets{resolved_content_box_inset.left, resolved_content_box_inset.right});
         }
         if (!own_margins_collapse_with_children.start) block_ctx.commit_strut();
 #endif
@@ -10573,6 +12885,76 @@ LayoutOutput compute_inner(
             bool item_pushed_below_float = false;
 #endif
 
+            // `justify-self` on an in-flow block-level box (css-align-3 6.1.1). `normal` lays the
+            // box out according to the default block layout rules. `stretch` does too: the default
+            // rules already stretch an auto-width box, so it only differs from `normal` for tables
+            // and replaced boxes, which would otherwise resolve their own width.
+            AlignItems justify_self = resolve_self_relative(
+                item.justify_self.value_or(justify_items), item.direction, direction, true);
+            bool is_stretch = justify_self.keyword == AlignItemsKeyword::Stretch;
+            std::optional<AlignItems> non_stretch_justify_self;
+            if (justify_self.keyword != AlignItemsKeyword::Normal && justify_self.keyword != AlignItemsKeyword::Stretch) {
+                non_stretch_justify_self = justify_self;
+            }
+
+            // The inputs to lay the item out with, given the stretch width available to it.
+            // Ref: src/compute/block.rs::block_item_known_dimensions + item_inputs closure
+            auto make_item_inputs = [&](float sw) -> LayoutInput {
+                SizeOpt known_dims;
+                // Unless stretched, tables and compressible replaced elements resolve their own width
+                if ((item.is_table || item.is_compressible_replaced) && !is_stretch) {
+                    known_dims = size_opt_none();
+                } else {
+                    // The automatic width of a block-level box whose `justify-self` is neither
+                    // `normal` nor `stretch` is equivalent to `fit-content` rather than `stretch`
+                    Dimension width_style = item.size_style.width;
+                    if (non_stretch_justify_self.has_value() && item.size_style.width.is_auto()) {
+                        width_style = Dimension::fit_content_keyword();
+                    }
+
+                    std::optional<float> keyword_width;
+                    std::optional<SizingKeywordResolution> width_resolution = resolve_sizing_keyword(
+                        width_style, std::optional<float>(sw), std::optional<float>(container_inner_width));
+                    if (width_resolution.has_value()) {
+                        if (width_resolution->kind == SizingKeywordResolution::Exact) {
+                            keyword_width = width_resolution->exact;
+                        } else {
+                            keyword_width = measure_child_size(
+                                tree, item.node_id, size_opt_none(), parent_size_final,
+                                Size<AvailableSpace>{width_resolution->available, AvailableSpace::max_content()},
+                                SizingMode::InherentSize, AbsoluteAxis::Horizontal,
+                                item.is_in_same_bfc ? Line_bool_TRUE : Line_bool_FALSE, measure_fn);
+                        }
+                    }
+
+                    std::optional<float> keyword_height = resolve_stretch_height(
+                        item.size_style.height, container_percentage_height, item_non_auto_margin,
+                        children_margins_adjoin_own_edges);
+
+                    known_dims = item.size;
+                    {
+                        float w = known_dims.width.value_or(keyword_width.value_or(sw));
+                        w = maybe_clamp_f32(w, item.min_size.width, item.max_size.width);
+                        known_dims.width = w;
+                    }
+                    known_dims.height = known_dims.height.has_value() ? known_dims.height : keyword_height;
+                    known_dims = size_opt_clamp(known_dims, item.min_size, item.max_size);
+                }
+
+                LayoutInput in;
+                in.run_mode = run_mode;
+                in.sizing_mode = SizingMode::InherentSize;
+                in.axis = RequestedAxis::Both;
+                in.known_dimensions = known_dims;
+                in.known_dimensions_are_definite = Size<bool>{true, true};
+                in.parent_size = parent_size_final;
+                in.available_space = Size<AvailableSpace>{
+                    AvailableSpace::definite(sw), available_space_final.height};
+                in.vertical_margins_are_collapsible =
+                    item.is_in_same_bfc ? Line_bool_TRUE : Line_bool_FALSE;
+                return in;
+            };
+
             float stretch_width;
             Point<float> float_avoiding_position;
             float float_avoiding_width;
@@ -10591,19 +12973,78 @@ LayoutOutput compute_inner(
 
 #ifdef TAFFY_FLOAT_LAYOUT
                 if (has_active_floats || block_ctx.has_active_floats(min_y)) {
-                    float x_margins[2] = {item_non_auto_margin.left, item_non_auto_margin.right};
+                    const FloatInsets x_margins{item_non_auto_margin.left, item_non_auto_margin.right};
                     float min_auto_width = -item_non_auto_x_margin_sum;
+                    // The item's height isn't known until it is laid out, so only its styled
+                    // (minimum) height is checked against floats below its top edge
+                    float min_height = std::max(
+                        maybe_clamp_f32(item.size.height.value_or(item.min_size.height.value_or(0.0f)),
+                                        item.min_size.height, item.max_size.height),
+                        item.padding_border_sum.height);
+
+                    // Whether the item's border box fits in the slot (at this position)
+                    auto fits_in_slot = [&](const float_layout::BfcSlot& s) -> bool {
+                        float width = item.size.width.has_value()
+                                          ? *item.size.width
+                                          : std::max(std::max(s.stretch_width, min_auto_width), 0.0f);
+                        width = maybe_clamp_f32(width, item.min_size.width, item.max_size.width);
+                        // The border box is never narrower than its padding and borders
+                        width = std::max(width, item.padding_border_sum.width);
+                        return width <= s.border_width + float_layout::FIT_TOLERANCE;
+                    };
+
+                    // The item may be taller than its minimum height, and so extend down beside
+                    // further floats that narrow the slot. Lay it out (with the same inputs as its
+                    // final layout, so that it is cached) and narrow the slot to the floats beside
+                    // its height until its height no longer reaches further floats. Like Gecko and
+                    // Servo, only retry when the slot gets strictly narrower: slot widths come from
+                    // float edges, so this terminates.
+                    // An item that resolves its own width (a table or replaced box that isn't
+                    // stretched) may be laid out wider than the width tested by `fits_in_slot`
+                    // (e.g. a table is never narrower than its min-content width), so its laid-out
+                    // width is checked against the slot too. Returns nullopt if the item doesn't fit
+                    // beside the floats at this position.
+                    const bool check_laid_out_width = (item.is_table || item.is_compressible_replaced) && !is_stretch;
+                    auto fit_to_slot = [&](float_layout::BfcSlot slot,
+                                           std::optional<size_t> after) -> std::optional<float_layout::BfcSlot> {
+                        if (slot.height == std::numeric_limits<float>::infinity() && !check_laid_out_width) {
+                            return slot;
+                        }
+                        float sw = std::max(std::max(slot.stretch_width, min_auto_width), 0.0f);
+                        for (;;) {
+                            LayoutInput inputs = make_item_inputs(sw);
+                            Size<float> sz = tree.compute_node_layout(item.node_id, inputs, measure_fn).size;
+                            if (check_laid_out_width && sz.width > slot.border_width + float_layout::FIT_TOLERANCE) {
+                                return std::nullopt;
+                            }
+                            if (sz.height <= slot.height) return slot;
+                            slot = block_ctx.find_bfc_slot(min_y, std::max(sz.height, min_height), x_margins,
+                                                           direction, item.clear, after);
+                            if (!fits_in_slot(slot)) return std::nullopt;
+                            float narrower_stretch_width = std::max(std::max(slot.stretch_width, min_auto_width), 0.0f);
+                            if (narrower_stretch_width >= sw) {
+                                if (check_laid_out_width
+                                    && sz.width > slot.border_width + float_layout::FIT_TOLERANCE) {
+                                    return std::nullopt;
+                                }
+                                return slot;
+                            }
+                            sw = narrower_stretch_width;
+                        }
+                    };
 
                     std::optional<size_t> slot_segment;
                     float_layout::BfcSlot slot;
                     for (;;) {
-                        slot = block_ctx.find_bfc_slot(min_y, x_margins, direction, item.clear, slot_segment);
+                        slot = block_ctx.find_bfc_slot(min_y, min_height, x_margins, direction, item.clear, slot_segment);
                         if (!slot.segment_id.has_value()) break;
-                        float width = item.size.width.has_value()
-                            ? *item.size.width
-                            : std::max(std::max(slot.stretch_width, min_auto_width), 0.0f);
-                        width = maybe_clamp_f32(width, item.min_size.width, item.max_size.width);
-                        if (width <= slot.border_width + float_layout::FIT_TOLERANCE) break;
+                        if (fits_in_slot(slot)) {
+                            std::optional<float_layout::BfcSlot> fitted = fit_to_slot(slot, slot_segment);
+                            if (fitted.has_value()) {
+                                slot = *fitted;
+                                break;
+                            }
+                        }
                         slot_segment = slot.segment_id;
                     }
                     if (slot.y > min_y) item_pushed_below_float = true;
@@ -10621,67 +13062,9 @@ LayoutOutput compute_inner(
                 }
             }
 
-            // `justify-self` on an in-flow block-level box (css-align-3 6.1.1)
-            AlignItems justify_self = resolve_self_relative(
-                item.justify_self.value_or(justify_items), item.direction, direction, true);
-            bool is_stretch = justify_self.keyword == AlignItemsKeyword::Stretch;
-            std::optional<AlignItems> non_stretch_justify_self;
-            if (justify_self.keyword != AlignItemsKeyword::Normal && justify_self.keyword != AlignItemsKeyword::Stretch) {
-                non_stretch_justify_self = justify_self;
-            }
 
-            SizeOpt item_known_dims;
-            if ((item.is_table || item.is_compressible_replaced) && !is_stretch) {
-                item_known_dims = size_opt_none();
-            } else {
-                // The automatic width of a block-level box whose `justify-self` is neither
-                // `normal` nor `stretch` is equivalent to `fit-content` rather than `stretch`
-                Dimension width_style = item.size_style.width;
-                if (non_stretch_justify_self.has_value() && item.size_style.width.is_auto()) {
-                    width_style = Dimension::fit_content_keyword();
-                }
-
-                std::optional<float> keyword_width;
-                std::optional<SizingKeywordResolution> width_resolution = resolve_sizing_keyword(
-                    width_style, std::optional<float>(stretch_width), std::optional<float>(container_inner_width));
-                if (width_resolution.has_value()) {
-                    if (width_resolution->kind == SizingKeywordResolution::Exact) {
-                        keyword_width = width_resolution->exact;
-                    } else {
-                        keyword_width = measure_child_size(
-                            tree, item.node_id, size_opt_none(), parent_size_final,
-                            Size<AvailableSpace>{width_resolution->available, AvailableSpace::max_content()},
-                            SizingMode::InherentSize, AbsoluteAxis::Horizontal,
-                            item.is_in_same_bfc ? Line_bool_TRUE : Line_bool_FALSE, measure_fn);
-                    }
-                }
-
-                std::optional<float> keyword_height = resolve_stretch_height(
-                    item.size_style.height, container_percentage_height, item_non_auto_margin,
-                    children_margins_adjoin_own_edges);
-
-                item_known_dims = item.size;
-                {
-                    float w = item_known_dims.width.value_or(keyword_width.value_or(stretch_width));
-                    w = maybe_clamp_f32(w, item.min_size.width, item.max_size.width);
-                    item_known_dims.width = w;
-                }
-                item_known_dims.height = item_known_dims.height.has_value()
-                    ? item_known_dims.height : keyword_height;
-                item_known_dims = size_opt_clamp(item_known_dims, item.min_size, item.max_size);
-            }
-
-            LayoutInput item_inputs;
-            item_inputs.run_mode = run_mode;
-            item_inputs.sizing_mode = SizingMode::InherentSize;
-            item_inputs.axis = RequestedAxis::Both;
-            item_inputs.known_dimensions = item_known_dims;
-            item_inputs.known_dimensions_are_definite = Size<bool>{true, true};
-            item_inputs.parent_size = parent_size_final;
-            item_inputs.available_space = Size<AvailableSpace>{
-                AvailableSpace::definite(stretch_width), available_space_final.height};
-            item_inputs.vertical_margins_are_collapsible =
-                item.is_in_same_bfc ? Line_bool_TRUE : Line_bool_FALSE;
+            LayoutInput item_inputs = make_item_inputs(stretch_width);
+            const SizeOpt item_known_dims = item_inputs.known_dimensions;
 
             std::optional<float> clear_threshold;
             float clear_pos = -std::numeric_limits<float>::infinity();
@@ -10719,7 +13102,7 @@ LayoutOutput compute_inner(
 
                     float inset_left = item_non_auto_margin.left + content_box_inset.left;
                     float inset_right = container_outer_width - width - inset_left;
-                    float insets[2] = {inset_left, inset_right};
+                    FloatInsets insets{inset_left, inset_right};
 
                     float estimated_y = committed_y_offset
                         + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
@@ -10984,7 +13367,8 @@ LayoutOutput compute_inner(
         float bottom_y_margin_offset;
         if (active_margin_set_has_clearance) {
             bottom_y_margin_offset = active_collapsible_margin_set.resolve();
-        } else if (own_margins_collapse_with_children.end) {
+        } else if (own_margins_collapse_with_children.end
+            || (is_collapsing_with_first_margin_set && own_margins_collapse_with_children.start)) {
             bottom_y_margin_offset = 0.0f;
         } else {
             bottom_y_margin_offset = last_child_bottom_margin_set.resolve();
@@ -11002,8 +13386,11 @@ LayoutOutput compute_inner(
 
     float intrinsic_outer_height = final_result.intrinsic_outer_height;
 #ifdef TAFFY_FLOAT_LAYOUT
+    // Root BFCs contain floats: the content height extends to the bottom margin edge of any
+    // floated descendant, and the container's bottom padding and border sit below that
     if (block_ctx.is_bfc_root() || establishes_new_bfc) {
-        intrinsic_outer_height = std::max(intrinsic_outer_height, block_ctx.floated_content_height_contribution());
+        intrinsic_outer_height = std::max(intrinsic_outer_height,
+            block_ctx.floated_content_height_contribution() + resolved_content_box_inset.bottom);
     }
 #endif
 
@@ -11323,6 +13710,10 @@ namespace detail {
         /// Detailed layout information recorded by the grid algorithm
         grid_detail::DetailedGridInfo detailed_info{};
 #endif
+#ifdef TAFFY_GRID_LANES
+        /// Detailed layout information recorded by the grid lanes algorithm
+        grid_detail::DetailedGridLanesInfo detailed_info_lanes{};
+#endif
     };
     struct NodeSlot {
         uint32_t generation{0};
@@ -11390,6 +13781,70 @@ namespace detail {
     inline Size<std::optional<float>> maybe_min_size(Size<std::optional<float>> v, Size<std::optional<float>> mn) {
         return {maybe_min(v.width, mn.width), maybe_min(v.height, mn.height)};
     }
+
+    // --- Leaf sizing (src/compute/leaf.rs::LeafSizing) ---
+
+    /// Resolved constraints for the preferred and used sizes of a leaf.
+    struct LeafSizing {
+        /// Minimum border-box size.
+        Size<std::optional<float>> min_size{};
+        /// Maximum border-box size.
+        Size<std::optional<float>> max_size{};
+        /// Padding and border floor, even if it exceeds the maximum.
+        Size<float> padding_border{};
+        /// Inset to the box that the aspect ratio applies to.
+        Size<float> box_sizing_adjustment{};
+        /// Preferred width-to-height ratio.
+        std::optional<float> aspect_ratio{std::nullopt};
+
+        /// Merge caller and style dimensions, then transfer a styled size to an unresolved axis.
+        inline Size<std::optional<float>> preferred_size(
+            Size<std::optional<float>> known_dimensions, Size<std::optional<float>> style_size) const {
+            Size<std::optional<float>> size = known_dimensions.or_(style_size);
+            if (!aspect_ratio.has_value()) return size;
+            const float ratio = *aspect_ratio;
+
+            if (size.width.has_value() && !size.height.has_value() && style_size.width.has_value()) {
+                return Size<std::optional<float>>{size.width,
+                                                  std::optional<float>(height_from_width(clamp_width(*size.width), ratio))};
+            }
+            if (!size.width.has_value() && size.height.has_value() && style_size.height.has_value()) {
+                const float height = clamp_height(*size.height) - box_sizing_adjustment.height;
+                return Size<std::optional<float>>{
+                    std::optional<float>(height * ratio + box_sizing_adjustment.width), size.height};
+            }
+            return size;
+        }
+
+        /// Resolve the final border-box size, including a ratio floor for measured height.
+        inline Size<float> used_size(Size<std::optional<float>> preferred, Size<float> measured) const {
+            const float width = clamp_width(preferred.width.has_value() ? *preferred.width : measured.width);
+            float height;
+            if (preferred.height.has_value()) {
+                height = *preferred.height;
+            } else if (aspect_ratio.has_value()) {
+                height = std::max(measured.height, height_from_width(width, *aspect_ratio));
+            } else {
+                height = measured.height;
+            }
+            return Size<float>{width, clamp_height(height)};
+        }
+
+        /// Apply the width bounds and padding/border floor.
+        inline float clamp_width(float width) const {
+            return std::max(maybe_clamp_f32(width, min_size.width, max_size.width), padding_border.width);
+        }
+
+        /// Apply the height bounds and padding/border floor.
+        inline float clamp_height(float height) const {
+            return std::max(maybe_clamp_f32(height, min_size.height, max_size.height), padding_border.height);
+        }
+
+        /// Transfer width to height in the box-sizing basis.
+        inline float height_from_width(float width, float ratio) const {
+            return (width - box_sizing_adjustment.width) / ratio + box_sizing_adjustment.height;
+        }
+    };
 
     // --- Sizing keyword resolution (src/compute/common/sizing_keyword.rs) ---
 
@@ -11956,9 +14411,20 @@ namespace detail {
                                                    has_resolve_absolute_grid_area<grid_detail::DetailedGridInfo>{});
     }
 
+#ifdef TAFFY_GRID_LANES
+    inline Rect<float> resolve_absolute_grid_area(const grid_detail::DetailedGridLanesInfo& info,
+                                                  const Style& child_style, Direction direction,
+                                                  Rect<float> padding_box) {
+        return info.resolve_absolute_grid_area(child_style.grid_row, child_style.grid_column, direction, padding_box);
+    }
+#endif
+
     /// Detailed grid info used by the out-of-flow positioning pass to resolve grid areas
     struct GridAreaLookup {
         const grid_detail::DetailedGridInfo* info{nullptr};
+#ifdef TAFFY_GRID_LANES
+        const grid_detail::DetailedGridLanesInfo* lanes_info{nullptr};
+#endif
     };
 #else
     /// Detailed grid info used by the out-of-flow positioning pass (no grid feature)
@@ -12096,6 +14562,16 @@ public:
     /// Read back the detailed grid information most recently recorded for `node`
     const grid_detail::DetailedGridInfo& detailed_layout_info(NodeId node) const {
         return nodes_[node.index].data.detailed_info;
+    }
+#endif
+#ifdef TAFFY_GRID_LANES
+    /// Record the grid lanes algorithm's detailed layout information for `node`
+    void set_detailed_grid_lanes_info(NodeId node, const grid_detail::DetailedGridLanesInfo& info) {
+        nodes_[node.index].data.detailed_info_lanes = info;
+    }
+    /// Read back the detailed grid lanes information most recently recorded for `node`
+    const grid_detail::DetailedGridLanesInfo& detailed_layout_info_lanes(NodeId node) const {
+        return nodes_[node.index].data.detailed_info_lanes;
     }
 #endif
 
@@ -12274,6 +14750,10 @@ private:
 #ifdef TAFFY_GRID
         if (node_style.display == Display::Grid) return compute_grid_layout_impl(node_id, inputs, measure_fn);
 #endif
+#ifdef TAFFY_GRID_LANES
+        if (node_style.display == Display::GridLanes)
+            return compute_grid_lanes_layout_impl(node_id, inputs, measure_fn);
+#endif
 #ifdef TAFFY_BLOCK_LAYOUT
         if (node_style.display == Display::Block || node_style.display == Display::FlowRoot)
             return compute_block_layout_impl(node_id, inputs, measure_fn);
@@ -12317,27 +14797,29 @@ private:
         const Size<float> box_sizing_adjustment =
             style.box_sizing == BoxSizing::ContentBox ? pb_sum : Size_f32_ZERO;
 
-        Size<std::optional<float>> node_size{};
+        Size<std::optional<float>> style_size{};
         Size<std::optional<float>> node_min_size{};
         Size<std::optional<float>> node_max_size{};
         std::optional<float> aspect_ratio{std::nullopt};
         if (sizing_mode == SizingMode::ContentSize) {
-            node_size = known_dimensions;
+            // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
+            style_size = Size<std::optional<float>>{};
+            node_min_size = Size<std::optional<float>>{};
+            node_max_size = Size<std::optional<float>>{};
         } else {
             aspect_ratio = style.aspect_ratio;
-            const auto style_size = detail::maybe_add_size(
-                maybe_resolve_size(style.size, parent_size).maybe_apply_aspect_ratio(aspect_ratio),
-                box_sizing_adjustment);
+            style_size = detail::maybe_add_size(maybe_resolve_size(style.size, parent_size), box_sizing_adjustment);
             const auto style_min_size = detail::maybe_add_size(
                 maybe_resolve_size(style.min_size, parent_size).maybe_apply_aspect_ratio(aspect_ratio),
                 box_sizing_adjustment);
             const auto style_max_size = detail::maybe_add_size(
                 maybe_resolve_size(style.max_size, parent_size), box_sizing_adjustment);
-            node_size = Size<std::optional<float>>{known_dimensions.width ? known_dimensions.width : style_size.width,
-                                                  known_dimensions.height ? known_dimensions.height : style_size.height};
             node_min_size = style_min_size;
             node_max_size = style_max_size;
         }
+
+        const detail::LeafSizing sizing{node_min_size, node_max_size, pb_sum, box_sizing_adjustment, aspect_ratio};
+        const Size<std::optional<float>> node_size = sizing.preferred_size(known_dimensions, style_size);
 
         // Scrollbar gutters are reserved when `overflow` is `Scroll` (axes transposed)
         const Point<float> scrollbar_gutter = detail::scrollbar_gutter_of(style);
@@ -12354,35 +14836,26 @@ private:
             || (node_min_size.height.has_value() && *node_min_size.height > 0.0f);
 
         // Return early if both width and height are known
-        if (run_mode == RunMode::ComputeSize && has_styles_preventing_being_collapsed_through) {
-            if (node_size.width.has_value() && node_size.height.has_value()) {
-                Size<float> size = detail::maybe_clamp_size(node_size, node_min_size, node_max_size)
-                                       .unwrap_or(Size<float>{0.0f, 0.0f});
-                size.width = std::max(size.width, pb_sum.width);
-                size.height = std::max(size.height, pb_sum.height);
-                LayoutOutput out;
-                out.size = size;
-                out.margins_can_collapse_through = false;
-                return out;
-            }
+        if (run_mode == RunMode::ComputeSize && has_styles_preventing_being_collapsed_through
+            && node_size.both_axis_defined()) {
+            LayoutOutput out;
+            out.size = sizing.used_size(node_size, Size_f32_ZERO);
+            out.margins_can_collapse_through = false;
+            return out;
         }
 
         // Compute available space
         Size<AvailableSpace> available_space;
         {
-            AvailableSpace width = known_dimensions.width ? AvailableSpace::definite(*known_dimensions.width)
-                                                          : inputs.available_space.width;
-            width = width.maybe_set(known_dimensions.width);
-            width = width.maybe_set(node_size.width);
+            AvailableSpace width = inputs.available_space.width.maybe_set(node_size.width);
             width = width.map_definite_value([&](float size) {
-                return maybe_clamp_f32(size, node_min_size.width, node_max_size.width) - content_box_inset.horizontal_axis_sum();
+                return maybe_clamp_f32(size, node_min_size.width, node_max_size.width)
+                    - content_box_inset.horizontal_axis_sum();
             });
-            AvailableSpace height = known_dimensions.height ? AvailableSpace::definite(*known_dimensions.height)
-                                                            : inputs.available_space.height;
-            height = height.maybe_set(known_dimensions.height);
-            height = height.maybe_set(node_size.height);
+            AvailableSpace height = inputs.available_space.height.maybe_set(node_size.height);
             height = height.map_definite_value([&](float size) {
-                return maybe_clamp_f32(size, node_min_size.height, node_max_size.height) - content_box_inset.vertical_axis_sum();
+                return maybe_clamp_f32(size, node_min_size.height, node_max_size.height)
+                    - content_box_inset.vertical_axis_sum();
             });
             available_space = {width, height};
         }
@@ -12394,21 +14867,8 @@ private:
                 : (run_mode == RunMode::PerformLayout ? Size<std::optional<float>>{} : known_dimensions);
         const Size<float> measured_size = measure_fn(measure_known, available_space, node_id, style);
 
-        Size<std::optional<float>> known_or_node{
-            known_dimensions.width ? known_dimensions.width : node_size.width,
-            known_dimensions.height ? known_dimensions.height : node_size.height};
-        Size<float> clamped_size{
-            known_or_node.width.value_or(measured_size.width + content_box_inset.horizontal_axis_sum()),
-            known_or_node.height.value_or(measured_size.height + content_box_inset.vertical_axis_sum())};
-        clamped_size = detail::maybe_clamp_size(Size<std::optional<float>>{clamped_size.width, clamped_size.height},
-                                                node_min_size, node_max_size)
-                           .unwrap_or(clamped_size);
-        Size<float> size{
-            clamped_size.width,
-            std::max(clamped_size.height,
-                     aspect_ratio.has_value() ? clamped_size.width / *aspect_ratio : 0.0f)};
-        size.width = std::max(size.width, pb_sum.width);
-        size.height = std::max(size.height, pb_sum.height);
+        const Size<float> size = sizing.used_size(
+            node_size, measured_size + content_box_inset.sum_axes());
 
         LayoutOutput out;
         out.size = size;
@@ -12637,6 +15097,10 @@ private:
 #ifdef TAFFY_GRID
             if (root_style.display == Display::Grid) grid_lookup.info = &nodes_[root.index].data.detailed_info;
 #endif
+#ifdef TAFFY_GRID_LANES
+            if (root_style.display == Display::GridLanes)
+                grid_lookup.lanes_info = &nodes_[root.index].data.detailed_info_lanes;
+#endif
             std::vector<NodeId> hoisted;
             OofCandidates unclaimed;
             perform_oof_layout_impl(root, candidates.inner, Size<float>{area_width, area_height},
@@ -12759,7 +15223,7 @@ private:
     /// and `stretch`) on the size styles of an absolutely positioned item, filling in the
     /// corresponding known dimensions. Port of `sizing_keyword::resolve_absolute_sizing_keywords`.
     template <typename MeasureFunction>
-    void resolve_absolute_sizing_keywords_impl(NodeId node, Size<std::optional<float>>& known_dimensions,
+    bool resolve_absolute_sizing_keywords_impl(NodeId node, Size<std::optional<float>>& known_dimensions,
                                                Size<Dimension> size_style, Size<float> area_size,
                                                Rect<std::optional<float>> inset, Rect<std::optional<float>> margin,
                                                SizingMode sizing_mode, MeasureFunction& measure_fn) {
@@ -12784,6 +15248,7 @@ private:
                                                       std::optional<float>(area_size.height))
                 : detail::SizingKeywordResolution{};
 
+        const bool height_is_measured = keyword_height.kind == detail::SizingKeywordKind::Measure;
         if (keyword_width.kind == detail::SizingKeywordKind::Measure
             && keyword_height.kind == detail::SizingKeywordKind::Measure) {
             const Size<float> measured = measure_child_size_both_impl(
@@ -12792,7 +15257,7 @@ private:
                 measure_fn);
             known_dimensions = Size<std::optional<float>>{std::optional<float>(measured.width),
                                                           std::optional<float>(measured.height)};
-            return;
+            return height_is_measured;
         }
         if (keyword_width.present()) {
             if (keyword_width.kind == detail::SizingKeywordKind::Exact) {
@@ -12817,6 +15282,7 @@ private:
                     AbsoluteAxis::Vertical, Line_bool_FALSE, measure_fn);
             }
         }
+        return height_is_measured;
     }
 
     /// Size and position a single out-of-flow box against its containing block, and store its
@@ -12840,6 +15306,16 @@ private:
             area_size = Size<float>{grid_area.right - grid_area.left, grid_area.bottom - grid_area.top};
             area_offset = Point<float>{grid_area.left, grid_area.top};
         }
+#ifdef TAFFY_GRID_LANES
+        else if (grid.lanes_info != nullptr) {
+            const Rect<float> padding_box{area_offset.x, area_offset.x + area_size.width, area_offset.y,
+                                          area_offset.y + area_size.height};
+            const Rect<float> grid_area =
+                detail::resolve_absolute_grid_area(*grid.lanes_info, child_style, direction, padding_box);
+            area_size = Size<float>{grid_area.right - grid_area.left, grid_area.bottom - grid_area.top};
+            area_offset = Point<float>{grid_area.left, grid_area.top};
+        }
+#endif
 #endif
 
         const Size<std::optional<float>> area_opt{std::optional<float>(area_size.width),
@@ -12937,8 +15413,9 @@ private:
 
         // Resolve any sizing keywords (min-content, max-content, fit-content, stretch) in the size
         // styles. An explicitly sized axis takes precedence over the automatic size below.
+        bool keyword_height_is_measured = false;
         if (child_style.size.width.is_sizing_keyword() || child_style.size.height.is_sizing_keyword()) {
-            resolve_absolute_sizing_keywords_impl(
+            keyword_height_is_measured = resolve_absolute_sizing_keywords_impl(
                 candidate.node, known_dimensions, child_style.size, area_size,
                 Rect<std::optional<float>>{left, right, top, bottom}, margin_opt, SizingMode::ContentSize, measure_fn);
             known_dimensions = detail::maybe_clamp_size(
@@ -12987,10 +15464,15 @@ private:
                                               min_size, max_size)
                          .unwrap_or(final_size);
 
+        // A height that is measured from the box's content (rather than coming from its styles, its
+        // containing block, or an aspect ratio) is not definite: percentage heights of the box's
+        // children do not resolve against it.
+        const bool height_is_definite = known_dimensions.height.has_value() && !keyword_height_is_measured;
+
         LayoutInput layout_input;
         layout_input.known_dimensions =
             Size<std::optional<float>>{final_size.width, final_size.height};
-        layout_input.known_dimensions_are_definite = Size<bool>{true, true};
+        layout_input.known_dimensions_are_definite = Size<bool>{true, height_is_definite};
         layout_input.parent_size = area_opt;
         layout_input.available_space = available_space_avail;
         layout_input.sizing_mode = SizingMode::ContentSize;
@@ -13364,6 +15846,10 @@ private:
 #ifdef TAFFY_GRID
         if (style.display == Display::Grid) grid_lookup.info = &nodes_[node_id.index].data.detailed_info;
 #endif
+#ifdef TAFFY_GRID_LANES
+        if (style.display == Display::GridLanes)
+            grid_lookup.lanes_info = &nodes_[node_id.index].data.detailed_info_lanes;
+#endif
 
         std::vector<NodeId> hoisted;
         OofCandidates unclaimed;
@@ -13445,6 +15931,14 @@ public:
         return grid_detail::compute_grid_layout(*this, node_id, inputs, measure_fn);
     }
 
+#ifdef TAFFY_GRID_LANES
+    // Grid Lanes layout implementation
+    template <typename MeasureFunction>
+    LayoutOutput compute_grid_lanes_layout_impl(NodeId node_id, LayoutInput inputs, MeasureFunction& measure_fn) {
+        return grid_detail::compute_grid_lanes_layout(*this, node_id, inputs, measure_fn);
+    }
+#endif
+
     // Block layout implementation
     // Ref: src/compute/block.rs
     template <typename MeasureFunction>
@@ -13465,6 +15959,9 @@ public:
         else if (children_[node.index].empty()) label = "LEAF";
         else if (s.display == Display::Flex) label = is_row(s.flex_direction) ? "FLEX ROW" : "FLEX COL";
         else if (s.display == Display::Grid) label = "GRID";
+#ifdef TAFFY_GRID_LANES
+        else if (s.display == Display::GridLanes) label = "GRID-LANES";
+#endif
         else if (s.display == Display::Block) label = "BLOCK";
 
         const char* fork_str = has_sibling ? "\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80 " : "\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 ";
